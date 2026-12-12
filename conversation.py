@@ -1,6 +1,6 @@
-"""Windows offline Russian recognition, utterance segmentation, optional OpenAI API."""
+"""Сегментация фраз, локальное распознавание (Whisper/Vosk) и OpenAI API."""
 
-import audioop
+import audio_io
 import providers as net
 import ctypes as c
 from collections import deque
@@ -27,7 +27,7 @@ class Detector:
             return
         ms = len(chunk) * 500 / self.rate
         self.elapsed += ms
-        loud = audioop.rms(chunk, 2) >= self.threshold
+        loud = audio_io.rms16(chunk) >= self.threshold
         if not self.started:
             self.pre.append((self.elapsed, chunk))
             while self.pre and self.elapsed - self.pre[0][0] > 360:
@@ -75,7 +75,27 @@ def engine():
     return dll, model
 
 
-def offline(wav, cancel, commands=None):
+def offline(wav, cancel, commands=None, cfg=None, home=None, report=None, ext=""):
+    """Локальное распознавание любого аудио (WAV/MP3/OGG…) движком Whisper или Vosk."""
+    import speech_rec
+
+    cfg = cfg or {}
+    if home is None:
+        home = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "JARVIS"
+    try:
+        text, _engine = speech_rec.recognize(wav, cfg, Path(home), cancel, report, ext)
+    except speech_rec.SttError as exc:
+        raise StopTask(str(exc)) from exc
+    if not text and not speech_rec.engines():
+        raise StopTask(
+            "Нет локального распознавания. Установите faster-whisper или vosk "
+            "(pip install -r requirements.txt) либо выберите распознавание «Облако» с ключом OpenAI/Gemini."
+        )
+    return text
+
+
+def offline_legacy(wav, cancel, commands=None):
+    """Старый движок 2.3: runtime/libvosk.dll + модель ru рядом с программой."""
     try:
         with wave.open(io.BytesIO(wav), "rb") as f:
             if (
@@ -85,7 +105,7 @@ def offline(wav, cancel, commands=None):
             ):
                 raise ValueError()
             data = f.readframes(f.getnframes())
-            data = audioop.ratecv(data, 2, 1, f.getframerate(), 16000, None)[0]
+            data = audio_io.resample_pcm16(data, f.getframerate(), 16000)
         lib, model = engine()
         if commands is not None:
             from desktop import ALIASES
@@ -175,7 +195,7 @@ def api(key, route, **kwargs):
         raise StopTask("Нет ответа OpenAI. Проверь подключение.") from exc
 
 
-def speak(key, text, voice):
+def speak(key, text, voice, speed=1.0):
     return api(
         key,
         "audio/speech",
@@ -184,25 +204,29 @@ def speak(key, text, voice):
             "voice": voice,
             "input": text,
             "response_format": "mp3",
+            **({"speed": max(0.25, min(4.0, float(speed)))} if speed and float(speed) != 1.0 else {}),
             "instructions": "Говори естественно, спокойно и выразительно. На русском языке произноси слова без иностранного акцента.",
         },
     )
 
 
-def transcribe(key, part):
+def transcribe(key, part, language="ru"):
     ext = {
         "audio/wav": "wav",
         "audio/mpeg": "mp3",
         "audio/ogg": "ogg",
         "audio/mp4": "m4a",
         "audio/webm": "webm",
-    }[part.mime_type]
+    }.get(part.mime_type)
+    data, mime = part.data, part.mime_type
+    if ext is None:
+        data, ext, mime = audio_io.to_wav16k(data), "wav", "audio/wav"
     return (
         api(
             key,
             "audio/transcriptions",
-            files={"file": ("utterance." + ext, part.data, part.mime_type)},
-            data={"model": "gpt-4o-mini-transcribe", "language": "ru"},
+            files={"file": ("utterance." + ext, data, mime)},
+            data={"model": "gpt-4o-mini-transcribe", "language": (language or "ru")[:2]},
         )
         .get("text", "")
         .strip()

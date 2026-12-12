@@ -264,6 +264,52 @@ def clean_env():
     }
 
 
+_APP_INDEX = {"home": None, "items": None}
+
+
+def app_index(home=None, force=False):
+    """Кэшированный индекс установленных приложений (только Windows)."""
+    import app_control
+
+    if home is None:
+        home = Path(os.environ.get("APPDATA") or Path.home() / ".config") / "JARVIS"
+    if force or _APP_INDEX["items"] is None or _APP_INDEX["home"] != str(home):
+        try:
+            _APP_INDEX["items"] = app_control.build_index(Path(home), force)
+        except Exception:
+            _APP_INDEX["items"] = []
+        _APP_INDEX["home"] = str(home)
+    return _APP_INDEX["items"]
+
+
+def app_plan(s, cfg):
+    """Команды управления приложениями: закрыть, переключиться, свернуть, громкость, запуск."""
+    m = re.fullmatch(
+        r"(?:поставь |сделай |установи )?громкость (?:на )?(\d{1,3})(?: ?%| процент(?:ов|а)?)?", s
+    )
+    if m and 0 <= int(m[1]) <= 100:
+        return [("set_volume", {"percent": int(m[1])})]
+    m = re.fullmatch(
+        r"(?:принудительно закрой|заверши процесс|убей процесс|убей|сними задачу) (.{2,60})", s
+    )
+    if m:
+        return [("close_app", {"name": m[1], "mode": "процесс"})]
+    m = re.fullmatch(r"(?:закрой|закрыть|выйди из) (?:приложение |программу |окно )?(.{2,60})", s)
+    if m:
+        return [("close_app", {"name": m[1], "mode": "окно"})]
+    m = re.fullmatch(
+        r"(?:переключись|переключи|перейди|вернись) (?:на|в|во) (?:окно |приложение )?(.{2,60})|покажи окно (.{2,60})",
+        s,
+    )
+    if m:
+        return [("switch_to_app", {"name": m[1] or m[2]})]
+    m = re.fullmatch(r"(сверни|разверни|восстанови) (?:окно |приложение )?(.{2,60})", s)
+    if m:
+        op = {"сверни": "minimize", "разверни": "maximize", "восстанови": "restore"}[m[1]]
+        return [("window_control", {"name": m[2], "action": op})]
+    return []
+
+
 def local_plan(text, cfg):
     """Exact local intents only. Never run a partially parsed command."""
     if not isinstance(text, str) or not cfg.get("tools", True):
@@ -272,6 +318,9 @@ def local_plan(text, cfg):
     import actions
 
     parsed = actions.parse(text, s)
+    if parsed:
+        return parsed
+    parsed = app_plan(re.sub(r"^(?:пожалуйста[, ]+|можешь )", "", s).strip(), cfg)
     if parsed:
         return parsed
     if s in (
@@ -349,6 +398,8 @@ def local_plan(text, cfg):
         )
         if target in lookup:
             steps.append(("open_url_or_app", {"target": lookup[target]}))
+        elif target != phrase and os.name == "nt" and installed_match(target):
+            steps.append(("launch_app", {"name": target}))
         elif phrase in (
             "громче",
             "тише",
@@ -378,6 +429,14 @@ def local_plan(text, cfg):
     return steps if len(steps) <= 8 else []
 
 
+def installed_match(name, home=None, threshold=0.8):
+    """Лучшее совпадение среди установленных приложений или None."""
+    import app_control
+
+    found = app_control.find(name, app_index(home), limit=1, threshold=threshold)
+    return found[0][1] if found else None
+
+
 class Tools:
     def __init__(self, home, cfg, confirm, cancel, report, info, local=False):
         (
@@ -403,6 +462,12 @@ class Tools:
                 self.transfer,
                 self.read_text,
                 self.app_action,
+                self.launch_app,
+                self.switch_to_app,
+                self.window_control,
+                self.close_app,
+                self.list_running_apps,
+                self.set_volume,
             ]
         }
 
@@ -442,7 +507,7 @@ class Tools:
                 or not isinstance(args, dict)
                 or not all(
                     type(v) is str
-                    or (name == "media" and k == "steps" and type(v) is int)
+                    or ((name, k) in (("media", "steps"), ("set_volume", "percent")) and type(v) is int)
                     for k, v in args.items()
                 )
             ):
@@ -693,3 +758,103 @@ class Tools:
         import actions
 
         return {"result": actions.execute(self, action, value)}
+
+    # ------------------------------------------------------------ приложения
+    def _app(self, name):
+        import app_control
+
+        if not name or len(name) > 80 or not name.isprintable():
+            raise Invalid("Укажи название приложения.")
+        if os.name != "nt":
+            raise Invalid("Управление приложениями работает в Windows.")
+        found = app_control.find(name, app_index(self.home), limit=3)
+        return found[0][1] if found else None
+
+    def launch_app(self, name: str) -> dict:
+        """Запустить любое установленное приложение по названию (меню Пуск, ярлыки, реестр, Microsoft Store): например Telegram, Spotify, Visual Studio Code, Discord."""
+        import app_control
+
+        entry = self._app(name)
+        if entry is None:
+            app_index(self.home, force=True)
+            entry = self._app(name)
+        if entry is None:
+            raise Invalid(f"Не нашёл приложение «{name}». Обнови список в Настройки → Программы.")
+        self.ask(f"Запустить приложение «{entry.name}»?\n{entry.target}")
+        app_control.launch(entry)
+        return {"result": "Запущено: " + entry.name}
+
+    def switch_to_app(self, name: str) -> dict:
+        """Переключиться на окно уже запущенного приложения (вывести на передний план)."""
+        import app_control
+
+        wins = app_control.match_windows(name, self._app(name))
+        if not wins:
+            raise Invalid(f"Окно «{name}» не найдено. Скажи «открой {name}».")
+        w = wins[0]
+        self.ask(f"Переключиться на окно?\n{w.title}  ({w.exe})")
+        app_control.focus(w)
+        return {"result": "Переключено на: " + (w.exe or name)}
+
+    def window_control(self, name: str, action: str) -> dict:
+        """Свернуть (minimize), развернуть (maximize) или восстановить (restore) окно приложения по названию."""
+        import app_control
+
+        if action not in ("minimize", "maximize", "restore"):
+            raise Invalid("Действие: minimize, maximize или restore.")
+        wins = app_control.match_windows(name, self._app(name))
+        if not wins:
+            raise Invalid(f"Окно «{name}» не найдено.")
+        w = wins[0]
+        label = {"minimize": "Свернуть", "maximize": "Развернуть", "restore": "Восстановить"}[action]
+        self.ask(f"{label} окно?\n{w.title}  ({w.exe})")
+        app_control.show(w, action)
+        return {"result": f"{label}: {w.exe or name}"}
+
+    def close_app(self, name: str, mode: str) -> dict:
+        """Закрыть приложение. mode: «окно» — корректно, как крестиком (можно сохранить данные); «процесс» — принудительно завершить процесс (несохранённые данные пропадут). Всегда требует подтверждения."""
+        import app_control
+
+        wins = app_control.match_windows(name, self._app(name))
+        if not wins:
+            raise Invalid(f"Не нашёл запущенное приложение «{name}».")
+        exe = wins[0].exe
+        if app_control.protected(exe) or exe in ("explorer.exe",) and mode != "окно":
+            raise Invalid("Системные процессы закрывать нельзя.")
+        same = [w for w in wins if w.exe == exe]
+        titles = "\n".join("• " + w.title for w in same[:6])
+        if mode == "процесс":
+            pids = sorted({w.pid for w in same})
+            self.ask(
+                f"⚠ ПРИНУДИТЕЛЬНО завершить процесс {exe} (PID {', '.join(map(str, pids))})?\n"
+                f"Несохранённые данные будут потеряны.\n{titles}"
+            )
+            for pid in pids:
+                app_control.kill(pid)
+            return {"result": "Процесс завершён: " + exe}
+        self.ask(f"Закрыть приложение {exe}? Программа может спросить о сохранении.\n{titles}")
+        for w in same:
+            app_control.close_window(w)
+        return {"result": "Отправлена команда закрытия: " + exe}
+
+    def list_running_apps(self) -> dict:
+        """Список открытых окон приложений (название программы и заголовок окна)."""
+        import app_control
+
+        if os.name != "nt":
+            raise Invalid("Нужна Windows.")
+        if not self.local:
+            self.ask("Передать выбранному ИИ список заголовков открытых окон?")
+        items = [{"app": w.exe, "title": w.title[:120]} for w in app_control.windows()[:40]]
+        return {"result": f"Открытых окон: {len(items)}", "data": items}
+
+    def set_volume(self, percent: int) -> dict:
+        """Установить общую громкость Windows в процентах (0–100)."""
+        import app_control
+
+        if not 0 <= percent <= 100:
+            raise Invalid("Громкость от 0 до 100.")
+        if os.name != "nt":
+            raise Invalid("Нужна Windows.")
+        self.ask(f"Установить громкость {percent}%?")
+        return {"result": app_control.set_volume(percent)}

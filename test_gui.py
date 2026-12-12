@@ -1,5 +1,9 @@
 """Windows interactive flow with temporary data, no network."""
 
+import os
+os.environ.setdefault("JARVIS_OFFLINE", "1")
+os.environ.setdefault("JARVIS_NO_KEYRING", "1")
+
 import tempfile, tkinter as tk
 from pathlib import Path
 import jarvis as core

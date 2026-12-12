@@ -29,6 +29,18 @@ from pathlib import Path
 
 from google.genai import types
 
+import audio_io
+import local_voice
+import speech_rec
+import system_integration as sysint
+from secure_store import mask as secure_mask
+
+
+def chatgpt_url_value(value):
+    import chatgpt_web
+
+    return chatgpt_web.normalize_url(value)
+
 # Чёткое сглаживание шрифтов (High-DPI) на Windows
 if sys.platform == "win32":
     try:
@@ -58,7 +70,10 @@ UI_FONT = "Segoe UI" if sys.platform == "win32" else "DejaVu Sans"
 DEFAULT_FISH_VOICE_ID = "536d3a5e000945adb7038665781a4aca"
 
 SYSTEM_VOICE = "Windows · локальный голос"
+PIPER_AUTO = "Piper · локальный нейроголос (авто)"
+PIPER_PREFIX = "piper: "
 VOICE_OPTIONS = [
+    PIPER_AUTO,
     net.ELEVEN,
     net.TTS,
     SYSTEM_VOICE,
@@ -87,6 +102,19 @@ VOICE_OPTIONS = [
 ]
 
 
+def voice_options():
+    """Список голосов: скачанные Piper-голоса + сетевые + Windows (запасной)."""
+    try:
+        piper = [PIPER_PREFIX + k for k in sorted(local_voice.installed(core.HOME))]
+    except Exception:
+        piper = []
+    return [PIPER_AUTO, *piper, *VOICE_OPTIONS[1:]]
+
+
+def is_local_voice(name):
+    return name == SYSTEM_VOICE or name == PIPER_AUTO or str(name).startswith(PIPER_PREFIX)
+
+
 FISH_URL = "https://api.fish.audio/v1/tts"
 FISH_MODEL = "s3-pro-free"
 FISH_SAMPLE_RATE = 44100
@@ -96,66 +124,42 @@ DEFAULT_WINDOW = "860x870"
 
 
 THEMES = {
-    "Океан": (
-        BG_DARK,
-        BG_PANEL,
-        BG_CARD,
-        BG_INPUT,
-        BORDER,
-        CYAN,
-        CYAN_DIM,
-        GOLD,
-        TEXT_MAIN,
-        TEXT_DIM,
-        RED,
-        GREEN,
-    ),
-    "Сумерки": (
-        "#110e1d",
-        "#1c172e",
-        "#2a2241",
-        "#161127",
-        "#42365d",
-        "#c7acff",
-        "#7961ab",
-        "#ffc76b",
-        "#f5f0ff",
-        "#bab0cd",
-        "#ff8997",
-        "#8ae8bd",
-    ),
-    "Светлая": (
-        "#eef2f8",
-        "#ffffff",
-        "#e2eaf6",
-        "#f6f9ff",
-        "#bdcbe1",
-        "#005d77",
-        "#22738e",
-        "#865204",
-        "#10233d",
-        "#415977",
-        "#ab2448",
-        "#63319b",
-    ),
-    "Графит": (
-        "#101112",
-        "#191b1e",
-        "#26292e",
-        "#131517",
-        "#40464e",
-        "#f7bf66",
-        "#996522",
-        "#ffd486",
-        "#f7f7f9",
-        "#c0c6cd",
-        "#fa8890",
-        "#8ed7d2",
-    ),
+    # bg_dark, panel, card, input, border, accent, accent_dim, gold, text, text_dim, red, lilac
+    "Неон": ("#07090f", "#0e131d", "#151c2a", "#0b1018", "#222c3f", "#4cc9f0", "#2a7fa8", "#ffc857", "#eef3fb", "#9aa9c2", "#ff6b81", "#b794ff"),
+    "Океан": (BG_DARK, BG_PANEL, BG_CARD, BG_INPUT, BORDER, CYAN, CYAN_DIM, GOLD, TEXT_MAIN, TEXT_DIM, RED, GREEN),
+    "Аврора": ("#0a0f0d", "#101a16", "#16241f", "#0c1512", "#24382f", "#34e3a4", "#1f8f69", "#ffd166", "#ecfbf4", "#9cbcae", "#ff7a8a", "#7cc7ff"),
+    "Полночь": ("#0b0b14", "#131322", "#1c1c31", "#10101c", "#2c2c4a", "#8c7bff", "#5a4cc2", "#ffb86b", "#f2f0ff", "#a9a6c9", "#ff7096", "#5ce1e6"),
+    "Сумерки": ("#110e1d", "#1c172e", "#2a2241", "#161127", "#42365d", "#c7acff", "#7961ab", "#ffc76b", "#f5f0ff", "#bab0cd", "#ff8997", "#8ae8bd"),
+    "Графит": ("#101112", "#191b1e", "#26292e", "#131517", "#40464e", "#f7bf66", "#996522", "#ffd486", "#f7f7f9", "#c0c6cd", "#fa8890", "#8ed7d2"),
+    "Светлая": ("#eef2f8", "#ffffff", "#e2eaf6", "#f6f9ff", "#bdcbe1", "#005d77", "#22738e", "#865204", "#10233d", "#415977", "#ab2448", "#63319b"),
+}
+ACCENTS = {
+    "Из темы": "",
+    "Циан": "#4cc9f0",
+    "Электрик": "#3a86ff",
+    "Изумруд": "#2ee59d",
+    "Лайм": "#b8f35b",
+    "Золото": "#ffbe0b",
+    "Оранж": "#ff8c42",
+    "Коралл": "#ff5d73",
+    "Роза": "#ff4fa3",
+    "Фиолет": "#9d7bff",
+    "Красный (Stark)": "#ff3b3b",
 }
 
 
-def apply_theme(name):
+def _mix(a, b, amount):
+    a, b = a.lstrip("#"), b.lstrip("#")
+    return "#" + "".join(
+        f"{round(int(a[i:i+2], 16) * (1 - amount) + int(b[i:i+2], 16) * amount):02x}" for i in (0, 2, 4)
+    )
+
+
+def valid_color(value):
+    return bool(re.fullmatch(r"#[0-9a-fA-F]{6}", str(value or "")))
+
+
+def apply_theme(name, accent=""):
     global BG_DARK, BG_PANEL, BG_CARD, BG_INPUT, BORDER, CYAN, CYAN_DIM, GOLD, TEXT_MAIN, TEXT_DIM, RED, GREEN
     (
         BG_DARK,
@@ -170,7 +174,16 @@ def apply_theme(name):
         TEXT_DIM,
         RED,
         GREEN,
-    ) = THEMES.get(name, THEMES["Океан"])
+    ) = THEMES.get(name, THEMES["Неон"])
+    if valid_color(accent):
+        CYAN = accent.lower()
+        CYAN_DIM = _mix(CYAN, BG_DARK, 0.45)
+
+
+def spaced(name):
+    """«JARVIS» → «J A R V I S» для заголовков."""
+    clean = re.sub(r"[^\w ]", "", name or "JARVIS").strip() or "JARVIS"
+    return " ".join(clean.upper()) if len(clean) <= 10 and " " not in clean else clean.upper()
 
 
 def button(parent, label, command, bright=False):
@@ -182,6 +195,8 @@ def button(parent, label, command, bright=False):
         bg=bg,
         fg=fg,
         bd=0,
+        relief="flat",
+        highlightthickness=0,
         font=(UI_FONT, 10, "bold" if bright else "normal"),
         cursor="hand2",
         activebackground=CYAN_DIM,
@@ -383,33 +398,37 @@ def bind_universal_clipboard(root: tk.Misc) -> None:
 class JarvisApp:
     def __init__(self, root):
         self.root = root
-        root.title("JARVIS   /   Desktop Agent 2.3")
-        root.configure(bg=BG_DARK)
-        root.minsize(540, 510)
+        root.minsize(560, 540)
         icon = Path(__file__).with_name("jarvis.ico")
         if icon.exists() and os.name == "nt":
-            root.iconbitmap(str(icon))
+            try:
+                root.iconbitmap(str(icon))
+            except Exception:
+                pass
         try:
             self.cfg = cfg = core.load()
         except Exception:
-            messagebox.showerror(
-                "Настройки",
-                f"Не удалось прочитать {core.CONFIG}. Файл не изменён. Переместите его и запустите снова.",
-            )
-            root.destroy()
-            return
+            self.cfg = cfg = {}
+        global UI_FONT
+        UI_FONT = cfg.get("font_family") or sysint.pick_font(root)
         self.live = False
         self.live_token = 0
         self.gate = None
-        self.theme = cfg.get("theme", "Океан")
-        apply_theme(self.theme)
+        self.theme = cfg.get("theme", core.DEFAULTS["theme"])
+        apply_theme(self.theme, cfg.get("accent", ""))
         root.configure(bg=BG_DARK)
-        self.vault_error = False
-        try:
-            self.vault = core.unseal(cfg)
-        except Exception:
-            self.vault = {}
-            self.vault_error = True
+        root.title(spaced(self.name()) + "   ·   Desktop Agent 3.0")
+        self.vault, self.vault_error = core.load_secrets(cfg)
+        self.player = audio_io.Player()
+        self.piper = local_voice.PiperEngine(core.HOME)
+        self._reply_audio = {}
+        self._audio_links = 0
+        self._hotkey = None
+        self._bound_keys = []
+        self._piper_downloading = False
+        self._start_look = (self.theme, cfg.get("accent", ""), cfg.get("font_family", "") or UI_FONT)
+        if os.name == "nt":  # индекс установленных приложений строится в фоне
+            threading.Thread(target=desktop.app_index, args=(core.HOME,), daemon=True).start()
         self._restore_geometry(cfg.get("geometry", DEFAULT_WINDOW))
         bind_universal_clipboard(root)
         self.assistant = core.Assistant(
@@ -430,9 +449,9 @@ class JarvisApp:
         self.voice_reply_var = tk.BooleanVar(value=cfg.get("voice_reply", False))
         self.topmost_var = tk.BooleanVar(value=bool(cfg.get("always_on_top", False)))
         self.fish_fast_var = tk.BooleanVar(value=bool(cfg.get("fish_fast", True)))
-        saved_voice = cfg.get("voice", SYSTEM_VOICE)
-        if saved_voice not in VOICE_OPTIONS:
-            saved_voice = SYSTEM_VOICE
+        saved_voice = cfg.get("voice", PIPER_AUTO)
+        if saved_voice not in voice_options():
+            saved_voice = PIPER_AUTO
         self.voice_choice_var = tk.StringVar(value=saved_voice)
         self._save_job = None
 
@@ -449,6 +468,7 @@ class JarvisApp:
         self._build_ui()
         self._apply_dark_titlebar()
         self._refresh()
+        self._bind_hotkeys()
         self._welcome()
         for var in (self.voice_reply_var, self.topmost_var):
             var.trace_add("write", self._change)
@@ -480,15 +500,22 @@ class JarvisApp:
             self.keys = core.model_keys(self.cfg, self.vault, self.provider)
         except ValueError:
             self.keys = []
-        if self.provider == "Локально" and not self.cfg.get("local_cloud_tts", False):
-            self.speech_voice = SYSTEM_VOICE
-        self.stt = (
-            "Vosk"
-            if not self.keys
-            or self.provider in (net.CLAUDE, net.CUSTOM)
-            or self.cfg.get("stt") == "Vosk"
-            else self.provider
-        )
+        if (
+            self.provider == "Локально"
+            and not self.cfg.get("local_cloud_tts", False)
+            and not is_local_voice(self.speech_voice)
+        ):
+            self.speech_voice = PIPER_AUTO
+        engines = speech_rec.engines()
+        cloud = bool(self.keys) and self.provider in ("OpenAI", "Gemini")
+        choice = self.cfg.get("stt", "Авто")
+        if choice == "Облако" and cloud:
+            self.stt = self.provider
+        elif engines:
+            self.stt = "/".join(engines) + (" → " + self.provider if cloud else "")
+        else:
+            self.stt = self.provider if cloud else "нет движка"
+        self.player.volume = max(0.0, min(1.5, int(self.cfg.get("tts_volume", 100)) / 100))
         self._resize_stage()
         self.entry.configure(
             height=1 if self.cfg.get("compact") else 3,
@@ -498,7 +525,6 @@ class JarvisApp:
             padx=10 if self.cfg.get("compact") else 20,
             spacing2=1 if self.cfg.get("compact") else 4,
         )
-        self.live_btn.config(text="Разговор · F4")
         self.fish_api_key = self.vault.get("fish") or os.getenv("FISH_API_KEY", "")
         self.fish_voice_id = self.cfg.get("fish_voice_id", DEFAULT_FISH_VOICE_ID)
         self._apply_topmost()
@@ -515,6 +541,7 @@ class JarvisApp:
 
     def ready(self):
         selected = {
+            net.CHATGPT: "chatgpt.com",
             net.CLAUDE: self.cfg.get("claude_model", net.CLAUDE_MODEL),
             net.CUSTOM: self.cfg.get("reason_model", net.MODEL),
             "OpenAI": self.cfg.get("openai_model", "gpt-4.1-mini"),
@@ -532,16 +559,35 @@ class JarvisApp:
             CYAN,
         )
 
+    def name(self):
+        return self.cfg.get("assistant_name") or core.DEFAULTS["assistant_name"]
+
+    def title_name(self):
+        return spaced(self.name())
+
     def _welcome(self):
+        if core.LOAD_WARNING:
+            self.append_log("НАСТРОЙКИ", core.LOAD_WARNING, "err")
         if self.vault_error:
             self.append_log(
                 "КЛЮЧИ",
-                "Windows не удалось расшифровать ключи. Замените их в настройках.",
+                "Не удалось прочитать сохранённые ключи: "
+                + str(self.vault_error)[:200]
+                + ". Введите их заново в Настройки → Доступ.",
                 "err",
             )
+        title = self.cfg.get("user_title", core.DEFAULTS["user_title"])
+        hour = datetime.datetime.now().hour
+        greet = (
+            "Доброй ночи" if hour < 5 or hour >= 23
+            else "Доброе утро" if hour < 12
+            else "Добрый день" if hour < 18
+            else "Добрый вечер"
+        )
         self.append_log(
-            "J A R V I S",
-            "Нажми на сферу, чтобы начать разговор. Или напиши: «Запиши в Блокнот: встреча в 15:00».",
+            self.title_name(),
+            f"{greet}{', ' + title if title else ''}. Нажми на сферу или {self.hotkey_label('talk')}, чтобы начать разговор. "
+            "Или напиши: «Открой Telegram», «Переключись на браузер», «Громкость 40».",
             "jarvis",
         )
         self.append_log(
@@ -625,6 +671,14 @@ class JarvisApp:
             "Ошибка записи", f"Нет доступа к {core.CONFIG}. Выйти без сохранения?"
         ):
             return
+        if self._hotkey is not None:
+            self._hotkey.stop()
+        try:
+            import chatgpt_web
+
+            threading.Thread(target=chatgpt_web.shutdown, daemon=True).start()
+        except Exception:
+            pass
         self.live = False
         self.cancel.set()
         self.is_recording = False
@@ -648,13 +702,71 @@ class JarvisApp:
         if btn is not None:
             btn.config(fg=CYAN if self.topmost_var.get() else TEXT_DIM)
 
+    HOTKEY_ACTIONS = {
+        "talk": ("Голосовой разговор", "toggle_live"),
+        "record": ("Разовая запись голоса", "toggle_recording"),
+        "stop": ("Стоп", "stop"),
+        "new_chat": ("Новый чат", "clear_chat"),
+        "settings": ("Настройки", "settings"),
+    }
+
+    def hotkeys(self):
+        return core.setting(self.cfg, "hotkeys")
+
+    def hotkey_label(self, action):
+        seq = self.hotkeys().get(action, "")
+        return seq.strip("<>").replace("Control-", "Ctrl+").replace("Alt-", "Alt+").replace("Shift-", "Shift+").replace("comma", ",")
+
+    def _bind_hotkeys(self):
+        for seq in self._bound_keys:
+            try:
+                self.root.unbind(seq)
+            except Exception:
+                pass
+        self._bound_keys = []
+        for action, seq in self.hotkeys().items():
+            if action not in self.HOTKEY_ACTIONS or not seq:
+                continue
+            method = getattr(self, self.HOTKEY_ACTIONS[action][1])
+            try:
+                self.root.bind(seq, lambda e, m=method: (m(), "break")[1])
+                self._bound_keys.append(seq)
+            except tk.TclError:
+                self.append_log("КЛАВИШИ", f"Неверное сочетание для «{self.HOTKEY_ACTIONS[action][0]}»: {seq}", "err")
+        if hasattr(self, "live_btn"):
+            self.live_btn.config(text="Разговор · " + self.hotkey_label("talk"))
+            self.mic_btn.config(text="Голос · " + self.hotkey_label("record"))
+            self.stop_btn.config(text="Стоп · " + self.hotkey_label("stop"))
+        # глобальная горячая клавиша (работает, даже когда окно не в фокусе)
+        if self._hotkey is not None:
+            self._hotkey.stop()
+            self._hotkey = None
+        if self.cfg.get("global_hotkey") and os.name == "nt":
+            combo = self.hotkeys().get("global_talk", "ctrl+alt+j")
+            try:
+                hk = sysint.GlobalHotkey(combo, lambda: self.root.after(0, self._global_talk))
+                if hk.start():
+                    self._hotkey = hk
+                else:
+                    self.append_log("КЛАВИШИ", f"Глобальное сочетание {combo}: {hk.error}", "err")
+            except ValueError as exc:
+                self.append_log("КЛАВИШИ", f"Глобальное сочетание {combo}: {exc}", "err")
+
+    def _global_talk(self):
+        try:
+            self.root.deiconify()
+            self.root.lift()
+        except Exception:
+            pass
+        self.toggle_live()
+
     def _apply_dark_titlebar(self) -> None:
         if sys.platform != "win32":
             return
         try:
             self.root.update_idletasks()
             hwnd = ctypes.windll.user32.GetParent(self.root.winfo_id())
-            val = ctypes.c_int(1)
+            val = ctypes.c_int(0 if self.theme == "Светлая" else 1)
             for attr in (
                 20,
                 19,
@@ -750,7 +862,7 @@ class JarvisApp:
         if self.live or self.busy or self.is_recording:
             return self.root.bell()
         w = tk.Toplevel(self.root, bg=BG_CARD)
-        w.title("Параметры JARVIS")
+        w.title("Параметры " + self.title_name())
         w.transient(self.root)
         w.grab_set()
         w.bind("<Escape>", lambda e: w.destroy())
@@ -759,44 +871,73 @@ class JarvisApp:
         tabs = tk.Frame(w, bg=BG_PANEL, padx=10, pady=14)
         tabs.pack(side="left", fill="y")
         tk.Label(
-            tabs, text="J  /  2.3", fg=CYAN, bg=BG_PANEL, font=(UI_FONT, 12, "bold")
+            tabs, text=self.title_name()[:14] + "  ·  3.0", fg=CYAN, bg=BG_PANEL, font=(UI_FONT, 12, "bold")
         ).pack(anchor="w", pady=(0, 16), padx=6)
-        pages = [tk.Frame(w, bg=BG_CARD, padx=22, pady=15) for _ in range(8)]
+        names = [
+            "Доступ",
+            "Ассистент",
+            "Персонализация",
+            "Голос",
+            "ChatGPT",
+            "Программы",
+            "Вид",
+            "Разговор",
+            "Горячие клавиши",
+            "API модели",
+            "API голоса",
+        ]
+        holders = []
+        pages = []
+        for _ in names:
+            holder = tk.Frame(w, bg=BG_CARD)
+            canvas = tk.Canvas(holder, bg=BG_CARD, highlightthickness=0, bd=0)
+            sb = ttk.Scrollbar(holder, orient="vertical", command=canvas.yview, style="Jarvis.Vertical.TScrollbar")
+            inner = tk.Frame(canvas, bg=BG_CARD, padx=22, pady=15)
+            win_id = canvas.create_window((0, 0), window=inner, anchor="nw")
+            inner.bind("<Configure>", lambda e, c=canvas: c.configure(scrollregion=c.bbox("all")))
+            canvas.bind("<Configure>", lambda e, c=canvas, i=win_id: c.itemconfigure(i, width=e.width))
+            canvas.configure(yscrollcommand=sb.set)
+            sb.pack(side="right", fill="y")
+            canvas.pack(side="left", fill="both", expand=True)
+            holder.canvas = canvas
+            holders.append(holder)
+            pages.append(inner)
+
+        def wheel(e):
+            for h in holders:
+                if h.winfo_ismapped():
+                    h.canvas.yview_scroll(int(-e.delta / 120) or (-1 if getattr(e, "num", 0) == 4 else 1), "units")
+
+        w.bind("<MouseWheel>", wheel)
+        w.bind("<Button-4>", wheel)
+        w.bind("<Button-5>", wheel)
 
         def tab(i):
-            for j, p in enumerate(pages):
+            for j, p in enumerate(holders):
                 p.pack_forget()
                 buttons[j].configure(fg=CYAN if i == j else TEXT_DIM)
-            pages[i].pack(fill="both", expand=True)
+            holders[i].pack(fill="both", expand=True)
 
         buttons = []
-        for i, t in enumerate(
-            [
-                "Доступ",
-                "Ассистент",
-                "Голос",
-                "Программы",
-                "Вид",
-                "Разговор",
-                "API модели",
-                "API голоса",
-            ]
-        ):
+        for i, t in enumerate(names):
             b = button(tabs, t, lambda i=i: tab(i))
-            b.config(padx=11, anchor="w")
-            b.pack(fill="x", pady=2)
+            b.config(padx=11, anchor="w", pady=5)
+            b.pack(fill="x", pady=1)
             buttons.append(b)
 
-        def label(p, t, c=TEXT_MAIN):
+        def label(p, t, c=TEXT_MAIN, bold=False):
             tk.Label(
                 p,
                 text=t,
                 bg=BG_CARD,
                 fg=c,
-                font=(UI_FONT, 10),
+                font=(UI_FONT, 10, "bold") if bold else (UI_FONT, 10 if c == TEXT_MAIN else 9),
                 justify="left",
-                wraplength=440,
+                wraplength=560,
             ).pack(anchor="w", pady=(8, 4))
+
+        def section(p, t):
+            tk.Label(p, text=t.upper(), bg=BG_CARD, fg=CYAN, font=(UI_FONT, 9, "bold")).pack(anchor="w", pady=(14, 2))
 
         def field(p, t, value="", mask=False):
             label(p, t)
@@ -809,9 +950,12 @@ class JarvisApp:
                 insertbackground=CYAN,
                 font=(UI_FONT, 11),
                 relief="flat",
+                highlightthickness=1,
+                highlightbackground=BORDER,
+                highlightcolor=CYAN,
                 show="•" if mask else "",
             )
-            en.pack(fill="x", ipady=7)
+            en.pack(fill="x", ipady=6)
             return v
 
         def pick(p, t, var, values, edit=False):
@@ -827,116 +971,192 @@ class JarvisApp:
             ).pack(fill="x", pady=(0, 8))
             return v
 
-        a, m, g, programs, look, talk, ai_page, tts_page = pages
+        def slider(p, t, value, lo, hi, res, fmt):
+            label(p, t)
+            v = tk.DoubleVar(value=value)
+            row = tk.Frame(p, bg=BG_CARD)
+            row.pack(fill="x")
+            out = tk.Label(row, bg=BG_CARD, fg=CYAN, font=(UI_FONT, 10, "bold"), width=6)
+            out.pack(side="right")
+            tk.Scale(
+                row, variable=v, from_=lo, to=hi, resolution=res, orient="horizontal", showvalue=False,
+                bg=CYAN_DIM, fg=TEXT_MAIN, troughcolor=BG_INPUT, highlightthickness=0, bd=0, width=10,
+                sliderlength=22, activebackground=CYAN, sliderrelief="flat",
+                command=lambda _=None: out.config(text=fmt(v.get())),
+            ).pack(side="left", fill="x", expand=True)
+            out.config(text=fmt(value))
+            return v
+
+        (a, m, persona, g, gpt, programs, look, talk, keys_page, ai_page, tts_page) = pages
 
         def option(page, title, values, value):
             return pick(page, title, tk.StringVar(value=value), values)
 
         def keyfield(page, title, name):
-            return field(
-                page,
-                title + ("  ·  сохранён" if self.vault.get(name) else ""),
-                "",
-                True,
-            )
+            saved = secure_mask(self.vault.get(name))
+            return field(page, title + (f"  ·  сохранён {saved}" if saved else ""), "", True)
 
+        # ------------------------------------------------ API модели
         ck = keyfield(ai_page, "Anthropic  /  API-ключ Claude", "claude")
-        cm = field(
-            ai_page, "ID модели Claude", self.cfg.get("claude_model", net.CLAUDE_MODEL)
-        )
+        cm = field(ai_page, "ID модели Claude", self.cfg.get("claude_model", net.CLAUDE_MODEL))
         custom_key = keyfield(ai_page, "Свой API  /  ключ Bearer", "reason_api")
-        chat_base = field(
-            ai_page,
-            "Базовый URL для Chat Completions",
-            self.cfg.get("chat_base", net.CHAT_URL),
-        )
-        reason_model = field(
-            ai_page, "ID модели у провайдера", self.cfg.get("reason_model", net.MODEL)
-        )
+        chat_base = field(ai_page, "Базовый URL для Chat Completions", self.cfg.get("chat_base", net.CHAT_URL))
+        reason_model = field(ai_page, "ID модели у провайдера", self.cfg.get("reason_model", net.MODEL))
         label(
             ai_page,
             "Выбери Claude или «Свой API» в Ассистенте. Для простого чата без tool calling отключи действия. Смена URL сбрасывает старый ключ. Не вставляй ключ в URL.",
             TEXT_DIM,
         )
+        # ------------------------------------------------ API голоса
         ek = keyfield(tts_page, "ElevenLabs  /  API-ключ", "eleven")
-        ev = field(
-            tts_page, "ElevenLabs  /  Voice ID", self.cfg.get("eleven_voice", "")
-        )
+        ev = field(tts_page, "ElevenLabs  /  Voice ID", self.cfg.get("eleven_voice", ""))
         tk_voice = keyfield(tts_page, "Свой TTS  /  ключ Bearer", "voice_api")
-        voice_base = field(
-            tts_page,
-            "Базовый URL для Audio Speech · ответ MP3",
-            self.cfg.get("voice_base", net.VOICE_URL),
-        )
-        voice_model = field(
-            tts_page,
-            "ID модели синтеза",
-            self.cfg.get("voice_model", "gpt-4o-mini-tts"),
-        )
+        voice_base = field(tts_page, "Базовый URL для Audio Speech · ответ MP3", self.cfg.get("voice_base", net.VOICE_URL))
+        voice_model = field(tts_page, "ID модели синтеза", self.cfg.get("voice_model", "gpt-4o-mini-tts"))
         voice_name = field(tts_page, "ID голоса", self.cfg.get("voice_name", "cedar"))
-        label(
-            tts_page,
-            "Активируй в разделе «Голос». Ключ TTS независим от модели. Пустой ключ оставляет сохранённый для этого URL.",
-            TEXT_DIM,
-        )
-        theme = option(
-            look,
-            "Цветовая тема · после перезапуска",
-            list(THEMES),
-            self.cfg.get("theme", "Океан"),
-        )
-        size = pick(
-            look,
-            "Размер текста и ввода",
-            self.size,
-            ["10", "11", "12", "13", "14", "16", "18"],
-        )
+        label(tts_page, "Активируй в разделе «Голос». Ключ TTS независим от модели. Пустой ключ оставляет сохранённый для этого URL.", TEXT_DIM)
+
+        # ------------------------------------------------ Персонализация
+        section(persona, "Ассистент")
+        a_name = field(persona, "Имя ассистента", self.name())
+        u_title = field(persona, "Как обращаться к вам (сэр, мисс, по имени…)", self.cfg.get("user_title", core.DEFAULTS["user_title"]))
+        language = option(persona, "Язык ответов и распознавания речи", ["ru — Русский", "en — English"], "en — English" if self.cfg.get("language", "ru").startswith("en") else "ru — Русский")
+        style = pick(persona, "Стиль ответа", self.style, core.STYLES)
+        section(persona, "Система")
+        autostart = tk.BooleanVar(value=bool(self.cfg.get("autostart", False)))
+        self._switch_row(persona, "Запускать вместе с Windows", autostart)
+        start_min = tk.BooleanVar(value=bool(self.cfg.get("start_minimized", False)))
+        self._switch_row(persona, "При автозапуске — свёрнутым", start_min)
+        save_voice = tk.BooleanVar(value=bool(self.cfg.get("save_voice_messages", True)))
+        self._switch_row(persona, "Сохранять голосовые сообщения для повторного прослушивания", save_voice, hint=str(core.HOME / "voice"))
+
+        # ------------------------------------------------ Вид
+        section(look, "Оформление")
+        theme = option(look, "Цветовая тема · после перезапуска", list(THEMES), self.cfg.get("theme", core.DEFAULTS["theme"]))
+        accent_name = next((k for k, v in ACCENTS.items() if v and v == self.cfg.get("accent")), "Из темы")
+        if self.cfg.get("accent") and accent_name == "Из темы":
+            accent_name = self.cfg["accent"]
+        accent = pick(look, "Акцентный цвет · название или #RRGGBB", tk.StringVar(value=accent_name), list(ACCENTS), True)
+
+        def choose_color():
+            from tkinter import colorchooser
+
+            c = colorchooser.askcolor(color=CYAN, parent=w, title="Акцентный цвет")
+            if c and c[1]:
+                accent.set(c[1])
+
+        button(look, "Выбрать цвет…", choose_color).pack(anchor="w")
+        try:
+            from tkinter import font as tkfont
+
+            fams = sorted(f for f in set(tkfont.families(w)) if not f.startswith("@"))
+        except Exception:
+            fams = []
+        font_family = pick(look, "Шрифт интерфейса · после перезапуска", tk.StringVar(value=self.cfg.get("font_family", "") or UI_FONT), fams[:400], True)
+        size = pick(look, "Размер текста и ввода", self.size, ["10", "11", "12", "13", "14", "16", "18"])
         compact = tk.BooleanVar(value=self.cfg.get("compact", False))
         self._switch_row(look, "Компактная лента и строка ввода", compact)
+        bubbles = tk.BooleanVar(value=self.cfg.get("bubbles", True))
+        self._switch_row(look, "Сообщения в «пузырях»", bubbles)
+        section(look, "Сфера и анимация тока")
         animate = tk.BooleanVar(value=self.cfg.get("animate", True))
         self._switch_row(look, "Анимация сферы", animate)
-        label(
-            look,
-            "Размер текста и компактность меняются сразу после сохранения. Положение и размер окна запоминаются.",
-            TEXT_DIM,
-        )
+        electric = tk.BooleanVar(value=self.cfg.get("electric", True))
+        self._switch_row(look, "Электрические разряды (анимация тока)", electric)
+        orb_speed = slider(look, "Скорость анимации", float(self.cfg.get("orb_speed", 1.0)), 0.3, 2.5, 0.1, lambda x: f"{x:.1f}×")
+        label(look, "Размер текста, компактность и анимация меняются сразу после сохранения. Тема, акцент и шрифт — после перезапуска.", TEXT_DIM)
+
+        # ------------------------------------------------ Разговор
         recognition = option(
-            talk, "Распознавание голоса", ["Авто", "Vosk"], self.cfg.get("stt", "Авто")
-        )
-        pause = option(
             talk,
-            "Пауза до отправки, мс",
-            ["600", "900", "1200", "1600", "2000"],
-            str(self.cfg.get("pause", 1200)),
+            "Распознавание голоса",
+            ["Авто", "Whisper", "Vosk", "Облако"],
+            {"Локально": "Авто"}.get(self.cfg.get("stt", "Авто"), self.cfg.get("stt", "Авто")),
         )
-        threshold = option(
-            talk,
-            "Порог микрофона · меньше для тихой речи",
-            ["150", "250", "370", "550", "800", "1200", "1800"],
-            str(self.cfg.get("threshold", 370)),
-        )
+        whisper_size = option(talk, "Модель Whisper · больше = точнее, но медленнее", speech_rec.WHISPER_SIZES, self.cfg.get("whisper_model", "small"))
+        mics = ["По умолчанию"]
+        try:
+            import sounddevice as sd
+
+            mics += sorted({d["name"] for d in sd.query_devices() if d.get("max_input_channels", 0) > 0})
+        except Exception:
+            pass
+        mic = option(talk, "Микрофон", mics, self.cfg.get("mic_device") or "По умолчанию")
+        pause = option(talk, "Пауза до отправки, мс", ["600", "900", "1200", "1600", "2000"], str(self.cfg.get("pause", 1200)))
+        threshold = option(talk, "Порог микрофона · меньше для тихой речи", ["150", "250", "370", "550", "800", "1200", "1800"], str(self.cfg.get("threshold", 370)))
+        engines = speech_rec.engines()
         label(
             talk,
-            "Авто: аудио получает OpenAI или Gemini. Для Claude и своего API — всегда Vosk. Vosk: аудио с микрофона остаётся на ПК, текст сложного запроса получает ИИ. Для полностью локальных команд выбери «Локально» в Ассистенте. F4 — начать или завершить.",
+            "Установлено: " + (", ".join(engines) if engines else "нет локальных движков — pip install faster-whisper vosk")
+            + ". Авто: локально Whisper → Vosk, при неудаче — облако (OpenAI/Gemini, если есть ключ). "
+            "Облако: аудио отправляется выбранному сервису. Модели скачиваются автоматически при первом использовании.",
             TEXT_DIM,
         )
+
+        # ------------------------------------------------ Программы
         apps = desktop.custom_apps(self.cfg)
-        label(programs, "Мои программы")
+        section(programs, "Установленные приложения")
         label(
             programs,
-            "Выбери проверенный локальный .exe и назови его, например «Телеграм». Потом скажи: «Открой Телеграм». Названия передаются выбранному ИИ, пути программ — нет.",
+            "JARVIS находит программы в меню «Пуск», на рабочем столе, в реестре и Microsoft Store. "
+            "Скажи: «Открой Spotify», «Переключись на Telegram», «Сверни Discord», «Закрой Steam», «Громкость 30». "
+            "Закрытие и принудительное завершение — только после подтверждения.",
             TEXT_DIM,
         )
-        listing = tk.Listbox(
-            programs,
-            bg=BG_INPUT,
-            fg=TEXT_MAIN,
-            selectbackground=CYAN_DIM,
-            relief="flat",
-            height=7,
-            font=(UI_FONT, 10),
-            exportselection=False,
-        )
+        idx_row = tk.Frame(programs, bg=BG_CARD)
+        idx_row.pack(fill="x", pady=4)
+        idx_info = tk.Label(programs, bg=BG_CARD, fg=TEXT_DIM, font=(UI_FONT, 9))
+        idx_search = tk.StringVar()
+        tk.Entry(idx_row, textvariable=idx_search, bg=BG_INPUT, fg=TEXT_MAIN, insertbackground=CYAN, relief="flat", font=(UI_FONT, 10)).pack(side="left", fill="x", expand=True, ipady=5)
+        idx_list = tk.Listbox(programs, bg=BG_INPUT, fg=TEXT_MAIN, selectbackground=CYAN_DIM, relief="flat", height=7, font=(UI_FONT, 10), exportselection=False)
+        idx_items = []
+
+        def idx_fill(*_):
+            import app_control
+
+            if not idx_list.winfo_exists():
+                return
+
+            items = desktop.app_index(core.HOME) or []
+            q = idx_search.get().strip()
+            shown = [e for _, e in app_control.find(q, items, limit=60, threshold=0.55)] if q else items[:300]
+            idx_items[:] = shown
+            idx_list.delete(0, "end")
+            for e in shown:
+                idx_list.insert("end", f"{e.name}   ·   {e.kind}")
+            idx_info.config(text=f"В индексе: {len(items)}" if items else ("Индекс доступен в Windows" if os.name != "nt" else "Индекс пуст — нажми «Обновить»"))
+
+        def idx_refresh():
+            idx_info.config(text="Сканирую…")
+
+            def work():
+                desktop.app_index(core.HOME, force=True)
+                self.root.after(0, idx_fill)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def idx_launch():
+            import app_control
+
+            if idx_list.curselection():
+                e = idx_items[idx_list.curselection()[0]]
+                try:
+                    app_control.launch(e)
+                except Exception as exc:
+                    messagebox.showerror("Запуск", str(exc), parent=w)
+
+        idx_search.trace_add("write", idx_fill)
+        button(idx_row, "Обновить", idx_refresh).pack(side="left", padx=6)
+        idx_list.pack(fill="x", pady=4)
+        idx_btns = tk.Frame(programs, bg=BG_CARD)
+        idx_btns.pack(fill="x")
+        button(idx_btns, "▶ Запустить", idx_launch, True).pack(side="left")
+        idx_info.pack(anchor="w")
+        self.root.after(50, idx_fill)
+
+        section(programs, "Мои программы")
+        label(programs, "Добавь свой .exe и назови его, например «Мой плеер». Потом скажи: «Открой мой плеер».", TEXT_DIM)
+        listing = tk.Listbox(programs, bg=BG_INPUT, fg=TEXT_MAIN, selectbackground=CYAN_DIM, relief="flat", height=5, font=(UI_FONT, 10), exportselection=False)
         listing.pack(fill="both", expand=True, pady=6)
 
         def refresh_list():
@@ -945,53 +1165,22 @@ class JarvisApp:
                 listing.insert("end", title + "   /   " + path)
 
         def add_program():
-            chosen = filedialog.askopenfilename(
-                parent=w,
-                title="Разрешить запуск программы",
-                filetypes=[("Приложение Windows", "*.exe")],
-            )
+            chosen = filedialog.askopenfilename(parent=w, title="Разрешить запуск программы", filetypes=[("Приложение Windows", "*.exe")])
             if not chosen:
                 return
             f = Path(chosen)
-            if (
-                not f.is_absolute()
-                or str(f).startswith("\\\\")
-                or f.suffix.lower() != ".exe"
-                or not f.is_file()
-                or f.is_symlink()
-            ):
-                return messagebox.showwarning(
-                    "Программа", "Выбери локальный .exe, не ярлык.", parent=w
-                )
-            alias = simpledialog.askstring(
-                "Программа",
-                "Название для команды «Открой …»",
-                initialvalue=f.stem,
-                parent=w,
-            )
+            if not f.is_absolute() or str(f).startswith("\\\\") or f.suffix.lower() != ".exe" or not f.is_file() or f.is_symlink():
+                return messagebox.showwarning("Программа", "Выбери локальный .exe, не ярлык.", parent=w)
+            alias = simpledialog.askstring("Программа", "Название для команды «Открой …»", initialvalue=f.stem, parent=w)
             if not alias:
                 return
             alias = alias.strip()
             if (
                 not re.fullmatch(r"[\w -]{1,35}", alias)
-                or alias.casefold()
-                in {
-                    x.casefold()
-                    for x in [
-                        *apps,
-                        *desktop.APPS,
-                        *desktop.ALIASES,
-                        *desktop.KNOWN,
-                        "Notes",
-                    ]
-                }
+                or alias.casefold() in {x.casefold() for x in [*apps, *desktop.APPS, *desktop.ALIASES, *desktop.KNOWN, "Notes"]}
                 or len(apps) >= 30
             ):
-                return messagebox.showwarning(
-                    "Программа",
-                    "Уникальное имя до 35 символов: буквы, числа, пробелы, дефис. Максимум 30 программ.",
-                    parent=w,
-                )
+                return messagebox.showwarning("Программа", "Уникальное имя до 35 символов: буквы, числа, пробелы, дефис. Максимум 30 программ.", parent=w)
             apps[alias] = str(f)
             refresh_list()
 
@@ -1001,134 +1190,164 @@ class JarvisApp:
                 refresh_list()
 
         refresh_list()
-        actions = tk.Frame(programs, bg=BG_CARD)
-        actions.pack(fill="x")
-        button(actions, "+ Добавить", add_program, True).pack(side="left")
-        button(actions, "Убрать из списка", remove_program).pack(side="right")
-        oa = field(
-            a,
-            "OpenAI API  /  " + ("настроен" if self.oa_key else "новый ключ"),
-            "",
-            True,
-        )
-        button(
-            a,
-            "Получить ключ OpenAI  ↗",
-            lambda: webbrowser.open("https://platform.openai.com/api-keys"),
-        ).pack(anchor="w")
+        actions_row = tk.Frame(programs, bg=BG_CARD)
+        actions_row.pack(fill="x")
+        button(actions_row, "+ Добавить", add_program, True).pack(side="left")
+        button(actions_row, "Убрать из списка", remove_program).pack(side="right")
+
+        # ------------------------------------------------ Доступ
+        oa = field(a, "OpenAI API  /  " + (f"сохранён {secure_mask(self.vault.get('openai'))}" if self.vault.get("openai") else ("из переменной окружения" if self.oa_key else "новый ключ")), "", True)
+        button(a, "Получить ключ OpenAI  ↗", lambda: webbrowser.open("https://platform.openai.com/api-keys")).pack(anchor="w", pady=(4, 0))
         gem = field(a, "Gemini  /  новый ключ или несколько через запятую", "", True)
-        label(
-            a,
-            (
-                "Ключей подключено: " + str(len(self.gemini_keys))
-                if self.gemini_keys
-                else "Ключ не задан"
-            )
-            + "  ·  Пусто — оставить как есть.",
-            TEXT_DIM,
-        )
-        button(
-            a,
-            "Получить ключ в Google AI Studio  ↗",
-            lambda: webbrowser.open("https://aistudio.google.com/apikey"),
-        ).pack(anchor="w")
-        fish = field(
-            a,
-            "Fish Audio  /  необязательно"
-            + ("  ·  настроен" if self.fish_api_key else ""),
-            "",
-            True,
-        )
+        label(a, ("Ключей подключено: " + str(len(self.gemini_keys)) if self.gemini_keys else "Ключ не задан") + "  ·  Пусто — оставить как есть.", TEXT_DIM)
+        button(a, "Получить ключ в Google AI Studio  ↗", lambda: webbrowser.open("https://aistudio.google.com/apikey")).pack(anchor="w")
+        fish = field(a, "Fish Audio  /  необязательно" + (f"  ·  сохранён {secure_mask(self.vault.get('fish'))}" if self.vault.get("fish") else ""), "", True)
         remove = tk.BooleanVar(value=False)
         self._switch_row(a, "Удалить сохранённые ключи", remove, on_color=RED)
-        label(
-            a,
-            "Ключи защищены Windows DPAPI. Claude и свой API — в разделе «API модели».",
-            TEXT_DIM,
-        )
-        provider = option(
-            m,
-            "Модель для диалога и действий",
-            ["Локально", "OpenAI", "Gemini", net.CLAUDE, net.CUSTOM],
-            self.provider,
-        )
-        oa_model = pick(
-            m,
-            "Модель OpenAI · можно указать свой ID",
-            tk.StringVar(value=self.cfg.get("openai_model", "gpt-4.1-mini")),
-            ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o", "gpt-5-mini"],
-            True,
-        )
-        model = pick(
-            m,
-            "Модель Gemini  /  можно ввести ID вручную",
-            self.model,
-            core.MODELS,
-            True,
-        )
-        style = pick(m, "Стиль ответа", self.style, core.STYLES)
+        backend = {"keyring": "Диспетчер учётных данных Windows (keyring)", "dpapi": "файл secrets.dat, зашифрованный Windows DPAPI", "file": "локальный файл secrets.json (только для разработки)"}
+        store = core.secret_store()
+        label(a, "Ключи хранятся отдельно от настроек: " + backend.get(store.backends()[0], "—") + ". Пустое поле — ключ не меняется.", TEXT_DIM)
 
+        # ------------------------------------------------ Ассистент
+        provider = option(m, "Модель для диалога и действий", ["Локально", net.CHATGPT, "OpenAI", "Gemini", net.CLAUDE, net.CUSTOM], self.provider)
+        oa_model = pick(m, "Модель OpenAI · можно указать свой ID", tk.StringVar(value=self.cfg.get("openai_model", "gpt-4.1-mini")), ["gpt-4.1-mini", "gpt-4.1", "gpt-4o-mini", "gpt-4o", "gpt-5-mini"], True)
+        model = pick(m, "Модель Gemini  /  можно ввести ID вручную", self.model, core.MODELS, True)
         tools = tk.BooleanVar(value=self.tools.get())
         self._switch_row(m, "Действия на ПК с подтверждением", tools)
-        label(
-            m,
-            "Claude и «Свой API» настраиваются в API модели. Для них микрофон использует локальный Vosk. В режиме «Локально» нет свободного диалога.",
-            TEXT_DIM,
-        )
-        voice = pick(g, "Голос", self.voice_choice_var, VOICE_OPTIONS)
+        label(m, "ChatGPT (веб) — вход в ваш аккаунт ChatGPT без API-ключа (вкладка ChatGPT). OpenAI — по API-ключу. Claude и «Свой API» — в API модели. «Локально» — только команды ПК.", TEXT_DIM)
+
+        # ------------------------------------------------ ChatGPT
+        section(gpt, "ChatGPT через ваш аккаунт")
+        label(gpt, "JARVIS открывает chatgpt.com во встроенном окне браузера с отдельным постоянным профилем. Войдите один раз — сессия сохранится между запусками. Пароли и cookies других браузеров не читаются.", TEXT_DIM)
+        gpt_url = field(gpt, "Адрес ChatGPT", self.cfg.get("chatgpt_url", core.DEFAULTS["chatgpt_url"]))
+        button(gpt, "Адрес по умолчанию", lambda: gpt_url.set(core.DEFAULTS["chatgpt_url"])).pack(anchor="w", pady=(4, 0))
+        gpt_browser = option(gpt, "Браузер для окна ChatGPT", ["auto", "msedge", "chrome", "chromium"], self.cfg.get("chatgpt_browser", "auto"))
+        gpt_show = tk.BooleanVar(value=bool(self.cfg.get("chatgpt_show_window", False)))
+        self._switch_row(gpt, "Показывать окно ChatGPT во время ответов", gpt_show)
+        gpt_status = tk.Label(gpt, bg=BG_CARD, fg=TEXT_DIM, font=(UI_FONT, 9), wraplength=560, justify="left", text="Статус: не проверен")
+        gpt_status.pack(anchor="w", pady=6)
+
+        def gpt_cfg():
+            return dict(self.cfg, chatgpt_url=gpt_url.get().strip() or core.DEFAULTS["chatgpt_url"], chatgpt_browser=gpt_browser.get(), chatgpt_show_window=gpt_show.get())
+
+        def gpt_run(fn_name):
+            import chatgpt_web
+
+            if not chatgpt_web.playwright_available():
+                gpt_status.config(text="Не установлен Playwright: pip install playwright", fg=RED)
+                return
+            gpt_status.config(text="Открываю окно ChatGPT…", fg=GOLD)
+            cfg_now = gpt_cfg()
+
+            def say(t, c=TEXT_DIM):
+                try:
+                    self.root.after(0, lambda: gpt_status.winfo_exists() and gpt_status.config(text=t, fg=c))
+                except Exception:
+                    pass
+
+            def work():
+                try:
+                    web = chatgpt_web.get(core.HOME, cfg_now)
+                    ok = web.login(on_status=say) if fn_name == "login" else web.status()
+                    say("Статус: вход выполнен ✓" if ok else "Статус: вход не выполнен. Нажмите «Войти в ChatGPT».", GREEN if ok else RED)
+                except Exception as exc:
+                    say("Ошибка: " + str(exc)[:300], RED)
+
+            threading.Thread(target=work, daemon=True).start()
+
+        gpt_row = tk.Frame(gpt, bg=BG_CARD)
+        gpt_row.pack(fill="x")
+        button(gpt_row, "Войти в ChatGPT", lambda: gpt_run("login"), True).pack(side="left")
+        button(gpt_row, "Проверить вход", lambda: gpt_run("status")).pack(side="left", padx=6)
+        label(gpt, "После входа выберите «ChatGPT (веб)» в разделе Ассистент. Для работы нужен установленный Edge/Chrome или «python -m playwright install chromium». Команды ПК (открыть программу, громкость) по-прежнему выполняются локально.", TEXT_DIM)
+
+        # ------------------------------------------------ Голос
+        section(g, "Голос ответа")
+        voice = pick(g, "Голос", self.voice_choice_var, voice_options())
+        rate = slider(g, "Скорость речи", float(self.cfg.get("tts_rate", 1.0)), 0.5, 2.0, 0.05, lambda x: f"{x:.2f}×")
+        volume = slider(g, "Громкость речи", float(self.cfg.get("tts_volume", 100)), 10, 150, 5, lambda x: f"{x:.0f}%")
+        vrow = tk.Frame(g, bg=BG_CARD)
+        vrow.pack(fill="x", pady=6)
+
+        def preview():
+            if provider.get() == "Локально" and not cloud.get() and not is_local_voice(voice.get()):
+                return messagebox.showinfo("Озвучка", "Включи сетевой голос для локальных команд или выбери Piper/Windows.", parent=w)
+            self._stop_audio()
+            old = (self.speech_voice, self.cfg)
+            self.speech_voice = voice.get()
+            self.cfg = dict(self.cfg, tts_rate=rate.get(), tts_volume=volume.get())
+            self.player.volume = volume.get() / 100
+            try:
+                self._speak(f"Проверка голоса. Все системы в норме{', ' + u_title.get() if u_title.get() else ''}.", True)
+            finally:
+                self.speech_voice, self.cfg = old
+
+        def open_manager():
+            self.voice_manager(w, voice)
+
+        button(vrow, "▶ Прослушать", preview, True).pack(side="left")
+        button(vrow, "Скачать голоса…", open_manager).pack(side="left", padx=6)
+        label(g, "Piper — нейросетевой голос, работает офлайн на вашем ПК. «Скачать голоса…» ищет бесплатные модели в интернете (каталог Piper на HuggingFace, в том числе русские) и скачивает их. Windows — только запасной вариант.", TEXT_DIM)
+        section(g, "Прочее")
         fast = tk.BooleanVar(value=self.fish_fast_var.get())
         report = tk.BooleanVar(value=self.cfg.get("speak_pc", True))
         self._switch_row(g, "Озвучивать сводку ПК даже без общей озвучки", report)
         cloud = tk.BooleanVar(value=self.cfg.get("local_cloud_tts", False))
         self._switch_row(g, "Сетевой голос для локальных команд без ИИ", cloud)
-
-        def preview():
-            if (
-                provider.get() == "Локально"
-                and not cloud.get()
-                and voice.get() != SYSTEM_VOICE
-            ):
-                return messagebox.showinfo(
-                    "Озвучка",
-                    "Включи сетевой голос для локальных команд или выбери облачную модель.",
-                    parent=w,
-                )
-            self._stop_audio()
-            old = self.speech_voice
-            self.speech_voice = voice.get()
-            try:
-                self._speak("Проверка голоса. Системы в норме, сэр.", True)
-            finally:
-                self.speech_voice = old
-
-        button(g, "Прослушать голос", preview).pack(anchor="w")
         self._switch_row(g, "Потоковое аудио Fish", fast)
         ref = field(g, "Fish Audio  /  ID голоса", self.fish_voice_id)
-        label(
-            g,
-            "Сетевые голоса передают текст, в том числе сводку ПК, провайдеру. Windows работает локально. Для ElevenLabs или «Свой TTS» заполни «API голоса», сохрани настройки и открой их снова для пробы.",
-            TEXT_DIM,
-        )
+
+        # ------------------------------------------------ Горячие клавиши
+        hk = self.hotkeys()
+        label(keys_page, "Формат Tk: <F4>, <Control-l>, <Alt-j>, <Control-Shift-space>. Работают, когда окно JARVIS активно.", TEXT_DIM)
+        hk_vars = {}
+        for action, (title, _m) in self.HOTKEY_ACTIONS.items():
+            hk_vars[action] = field(keys_page, title, hk.get(action, ""))
+        section(keys_page, "Глобальная горячая клавиша")
+        global_on = tk.BooleanVar(value=bool(self.cfg.get("global_hotkey", False)))
+        self._switch_row(keys_page, "Голосовой разговор из любого окна", global_on)
+        global_combo = field(keys_page, "Сочетание (например ctrl+alt+j, win+shift+space)", hk.get("global_talk", "ctrl+alt+j"))
 
         def apply():
             mod = model.get().strip()
             if not re.fullmatch(r"[a-zA-Z0-9._-]{1,100}", oa_model.get().strip()):
                 tab(1)
-                return messagebox.showerror(
-                    "Модель", "Укажи ID модели OpenAI.", parent=w
-                )
+                return messagebox.showerror("Модель", "Укажи ID модели OpenAI.", parent=w)
             if mod != "Авто" and not re.fullmatch(r"gemini-[a-zA-Z0-9._-]{1,90}", mod):
                 tab(1)
-                return messagebox.showerror(
-                    "Модель", "Введите ID вида gemini-… или выберите Авто.", parent=w
-                )
+                return messagebox.showerror("Модель", "Введите ID вида gemini-… или выберите Авто.", parent=w)
+            acc = accent.get().strip()
+            acc = ACCENTS.get(acc, acc)
+            if acc and not valid_color(acc):
+                tab(6)
+                return messagebox.showerror("Цвет", "Акцент: выберите из списка или введите #RRGGBB.", parent=w)
+            hotkeys = {}
+            for action, var in hk_vars.items():
+                seq = var.get().strip()
+                if seq:
+                    try:
+                        probe = tk.Frame(w)
+                        probe.bind(seq, lambda e: None)
+                        probe.destroy()
+                    except tk.TclError:
+                        tab(8)
+                        return messagebox.showerror("Горячие клавиши", f"Неверное сочетание: {seq}", parent=w)
+                hotkeys[action] = seq
+            if len({v for v in hotkeys.values() if v}) != len([v for v in hotkeys.values() if v]):
+                tab(8)
+                return messagebox.showerror("Горячие клавиши", "Сочетания не должны повторяться.", parent=w)
+            combo = global_combo.get().strip() or "ctrl+alt+j"
+            if global_on.get():
+                try:
+                    sysint.parse_global(combo)
+                except ValueError as exc:
+                    tab(8)
+                    return messagebox.showerror("Глобальная клавиша", str(exc), parent=w)
+            hotkeys["global_talk"] = combo
+            name_value = a_name.get().strip()[:40] or core.DEFAULTS["assistant_name"]
             vault = dict(self.vault)
             if remove.get():
-                if not messagebox.askyesno(
-                    "Доступ",
-                    "Удалить все сохранённые ключи? Переменные окружения останутся.",
-                    parent=w,
-                ):
+                if not messagebox.askyesno("Доступ", "Удалить все сохранённые ключи? Переменные окружения останутся.", parent=w):
                     return
                 vault.clear()
             else:
@@ -1141,10 +1360,8 @@ class JarvisApp:
             try:
                 url = net.base(chat_base.get())
                 voice_url = net.base(voice_base.get())
-                for name in (cm, reason_model, voice_model, voice_name):
-                    if not re.fullmatch(
-                        r"[a-zA-Z0-9_.:/@-]{1,170}", name.get().strip()
-                    ):
+                for nm in (cm, reason_model, voice_model, voice_name):
+                    if not re.fullmatch(r"[a-zA-Z0-9_.:/@-]{1,170}", nm.get().strip()):
                         raise ValueError("Проверь ID моделей и голоса на вкладках API.")
             except ValueError as exc:
                 return messagebox.showerror("Настройки API", str(exc), parent=w)
@@ -1153,46 +1370,44 @@ class JarvisApp:
                     vault["claude"] = ck.get().strip()
                 if ek.get().strip():
                     vault["eleven"] = ek.get().strip()
-                for field_key, slot, destination in [
-                    (custom_key, "reason_api", url),
-                    (tk_voice, "voice_api", voice_url),
-                ]:
+                for field_key, slot, destination in [(custom_key, "reason_api", url), (tk_voice, "voice_api", voice_url)]:
                     if field_key.get().strip() and not messagebox.askyesno(
                         "Доверенный сервис?",
-                        "Использовать введённый ключ только для адреса:\n"
-                        + destination
-                        + "\n\nПроверь адрес провайдера. Здесь будут обрабатываться запросы или речь.",
+                        "Использовать введённый ключ только для адреса:\n" + destination + "\n\nПроверь адрес провайдера. Здесь будут обрабатываться запросы или речь.",
                         default="no",
                         parent=w,
                     ):
                         return
                     net.save_binding(vault, slot, destination, field_key.get())
             selected = provider.get()
-            if (
-                selected == self.provider == "Локально"
-                and not remove.get()
-                and (oa.get().strip() or gem.get().strip())
-            ):
+            if selected == self.provider == "Локально" and not remove.get() and (oa.get().strip() or gem.get().strip()):
                 suggested = "OpenAI" if oa.get().strip() else "Gemini"
                 if messagebox.askyesno(
                     "Подключение",
-                    "Включить диалог с "
-                    + suggested
-                    + "? Запросы и при распознавании Авто также аудио будут передаваться сервису.",
+                    "Включить диалог с " + suggested + "? Запросы и при распознавании Авто также аудио будут передаваться сервису.",
                     parent=w,
                 ):
                     selected = suggested
-            reset = selected != self.provider or oa_model.get().strip() != self.cfg.get(
-                "openai_model", "gpt-4.1-mini"
-            )
+            # Ключи сохраняются ПЕРВЫМИ и отдельно от настроек; при ошибке настройки не трогаем.
+            if remove.get() or vault != self.vault:
+                try:
+                    where = core.save_secrets(vault)
+                except Exception as exc:
+                    return messagebox.showerror("Ключи", "Ключи не сохранены: " + str(exc)[:400], parent=w)
+                self.append_log("КЛЮЧИ", "Ключи сохранены (" + where + ").", "sys")
+            reset = selected != self.provider or oa_model.get().strip() != self.cfg.get("openai_model", "gpt-4.1-mini")
             reset = (
                 reset
                 or url != self.cfg.get("chat_base", net.CHAT_URL)
                 or cm.get().strip() != self.cfg.get("claude_model", net.CLAUDE_MODEL)
                 or reason_model.get().strip() != self.cfg.get("reason_model", net.MODEL)
             )
+            lang = language.get()[:2]
             changes = dict(
                 animate=animate.get(),
+                electric=electric.get(),
+                orb_speed=round(float(orb_speed.get()), 2),
+                bubbles=bubbles.get(),
                 speak_pc=report.get(),
                 local_cloud_tts=cloud.get(),
                 claude_model=cm.get().strip(),
@@ -1205,8 +1420,12 @@ class JarvisApp:
                 provider=selected,
                 openai_model=oa_model.get().strip(),
                 theme=theme.get(),
+                accent=acc,
+                font_family=font_family.get().strip(),
                 compact=compact.get(),
                 stt=recognition.get(),
+                whisper_model=whisper_size.get(),
+                mic_device="" if mic.get() == "По умолчанию" else mic.get(),
                 pause=int(pause.get()),
                 threshold=int(threshold.get()),
                 apps=apps,
@@ -1215,33 +1434,36 @@ class JarvisApp:
                 size=size.get(),
                 tools=tools.get(),
                 voice=voice.get(),
+                tts_rate=round(float(rate.get()), 2),
+                tts_volume=int(volume.get()),
                 fish_fast=fast.get(),
                 fish_voice_id=ref.get().strip(),
+                assistant_name=name_value,
+                user_title=u_title.get().strip()[:40],
+                language=lang,
+                autostart=autostart.get(),
+                start_minimized=start_min.get(),
+                save_voice_messages=save_voice.get(),
+                hotkeys=hotkeys,
+                global_hotkey=global_on.get(),
+                chatgpt_url=chatgpt_url_value(gpt_url.get()),
+                chatgpt_browser=gpt_browser.get(),
+                chatgpt_show_window=gpt_show.get(),
             )
-            if remove.get() or vault != self.vault:
-                try:
-                    changes["vault"] = core.seal(vault)
-                except Exception:
-                    return messagebox.showerror(
-                        "Ключи",
-                        "Шифрование недоступно. Используйте переменные окружения.",
-                        parent=w,
-                    )
+            changes.pop("vault", None)
             if not self._save_config(changes):
-                return messagebox.showerror(
-                    "Запись", f"Проверьте права на {core.HOME}", parent=w
-                )
+                return messagebox.showerror("Запись", f"Проверьте права на {core.HOME}", parent=w)
+            if autostart.get() != sysint.autostart_enabled() and os.name == "nt":
+                try:
+                    sysint.set_autostart(autostart.get())
+                except OSError as exc:
+                    self.append_log("АВТОЗАПУСК", "Не удалось изменить автозапуск: " + str(exc), "err")
             self._stop_audio()
-            if reset or vault != self.vault or self.model.get() != mod:
-                self.assistant = core.Assistant(
-                    lambda msg: self.append_log("АГЕНТ", msg, "sys")
-                )
-                self.append_log(
-                    "СИСТЕМА", "Модель или ключ изменены. Начат новый контекст.", "sys"
-                )
+            if reset or vault != self.vault or self.model.get() != mod or lang != self.cfg.get("language"):
+                self.assistant = core.Assistant(lambda msg: self.append_log("АГЕНТ", msg, "sys"))
+                self.append_log("СИСТЕМА", "Модель, ключ или язык изменены. Начат новый контекст.", "sys")
             self.vault = vault
-            if "vault" in changes:
-                self.vault_error = False
+            self.vault_error = ""
             for dest, k in [
                 (self.model, "model"),
                 (self.style, "style"),
@@ -1252,55 +1474,214 @@ class JarvisApp:
             ]:
                 dest.set(changes[k])
             self._refresh()
-            if self.theme != theme.get():
-                self.append_log(
-                    "ВИД", "Чтобы применить новую тему, перезапусти приложение.", "sys"
-                )
+            self._bind_hotkeys()
+            self._apply_live_look()
+            if self._start_look != (theme.get(), acc, font_family.get().strip()):
+                self.append_log("ВИД", "Новая тема, акцент или шрифт применятся после перезапуска.", "sys")
             w.destroy()
             self.entry.focus_set()
 
         button(footer, "Сохранить", apply, True).pack(side="right")
         button(footer, "Отмена", w.destroy).pack(side="left")
         tab(0)
-        for p in pages:
-            p.update_idletasks()
         w.update_idletasks()
         scale = max(1, float(w.tk.call("tk", "scaling")) / 1.33)
-        w.geometry(
-            f"{min(w.winfo_screenwidth()-40,int(775 * scale))}x{min(w.winfo_screenheight() - 80, int(660 * scale))}"
-        )
+        w.geometry(f"{min(w.winfo_screenwidth()-40,int(860 * scale))}x{min(w.winfo_screenheight() - 80, int(700 * scale))}")
+
+    def _apply_live_look(self):
+        """Применяет то, что можно поменять без перезапуска."""
+        self.root.title(self.title_name() + "   ·   Desktop Agent 3.0")
+        if hasattr(self, "title_lbl"):
+            self.title_lbl.config(text=self.title_name())
+        self._style_log()
+
+    def voice_manager(self, parent, voice_var=None):
+        """Окно поиска, скачивания и выбора локальных голосов Piper."""
+        w = tk.Toplevel(parent, bg=BG_CARD, padx=16, pady=14)
+        w.title("Локальные голоса Piper")
+        w.transient(parent)
+        w.grab_set()
+        w.geometry("920x600")
+        state = {"voices": [], "shown": [], "cancel": None}
+        msgs = queue.Queue()
+        tk.Label(w, text="ЛОКАЛЬНЫЕ НЕЙРОГОЛОСА", bg=BG_CARD, fg=CYAN, font=(UI_FONT, 11, "bold")).pack(anchor="w")
+        tk.Label(
+            w,
+            text="Бесплатные голоса Piper работают без интернета после скачивания. Источник: каталог rhasspy/piper-voices на HuggingFace + поиск сторонних голосов.",
+            bg=BG_CARD, fg=TEXT_DIM, font=(UI_FONT, 9), wraplength=720, justify="left",
+        ).pack(anchor="w", pady=(2, 8))
+        top = tk.Frame(w, bg=BG_CARD)
+        top.pack(fill="x")
+        lang_var = tk.StringVar(value="ru" if not self.cfg.get("language", "ru").startswith("en") else "en")
+        ttk.Combobox(top, textvariable=lang_var, values=["ru", "en", "uk", "kk", "de", "fr", "es", "it", "pl", "zh", "все"], width=6, state="normal", style="Jarvis.TCombobox").pack(side="left")
+        q = tk.StringVar()
+        tk.Entry(top, textvariable=q, bg=BG_INPUT, fg=TEXT_MAIN, insertbackground=CYAN, relief="flat", font=(UI_FONT, 10)).pack(side="left", fill="x", expand=True, padx=6, ipady=5)
+        lst = tk.Listbox(w, bg=BG_INPUT, fg=TEXT_MAIN, selectbackground=CYAN_DIM, relief="flat", font=(UI_FONT, 10), exportselection=False)
+        lst.pack(fill="both", expand=True, pady=8)
+        prog = ttk.Progressbar(w, mode="determinate", maximum=100)
+        prog.pack(fill="x")
+        status = tk.Label(w, bg=BG_CARD, fg=TEXT_DIM, font=(UI_FONT, 9), anchor="w", text="Загрузка каталога…")
+        status.pack(fill="x", pady=(4, 6))
+        row = tk.Frame(w, bg=BG_CARD)
+        row.pack(fill="x")
+
+        def fill(*_):
+            have = local_voice.installed(core.HOME)
+            lang = lang_var.get().strip()
+            voices = local_voice.filter_voices(state["voices"], "" if lang in ("все", "") else lang, q.get())
+            installed_extra = [
+                local_voice.VoiceInfo(k, k, "", "скачан", "", 0, {}) for k in have if k not in {v.key for v in state["voices"]}
+            ]
+            state["shown"] = installed_extra + voices
+            lst.delete(0, "end")
+            for v in state["shown"]:
+                mark = "✓ " if v.key in have else "   "
+                lst.insert("end", mark + (local_voice.voice_label(v.key, core.HOME) if v.lang_name == "скачан" else v.label))
+
+        def pump():
+            try:
+                while True:
+                    kind, val = msgs.get_nowait()
+                    if kind == "status":
+                        status.config(text=val)
+                    elif kind == "progress":
+                        prog["value"] = val
+                    elif kind == "catalog":
+                        state["voices"] = val + [x for x in state["voices"] if x.source != "official"]
+                        fill()
+                    elif kind == "community":
+                        state["voices"] = [x for x in state["voices"] if x.source == "official"] + val
+                        fill()
+                    elif kind == "refresh":
+                        fill()
+                        if voice_var is not None:
+                            voice_var.set(val)
+            except queue.Empty:
+                pass
+            if w.winfo_exists():
+                w.after(120, pump)
+
+        def load_catalog(force=False):
+            def work():
+                try:
+                    msgs.put(("catalog", local_voice.fetch_catalog(core.HOME, force)))
+                    msgs.put(("status", "Каталог загружен. Выберите голос и нажмите «Скачать»."))
+                except Exception as exc:
+                    msgs.put(("status", "Нет доступа к каталогу: " + str(exc)[:200]))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def search_online():
+            msgs.put(("status", "Ищу голоса Piper на HuggingFace…"))
+            query = q.get().strip() or ("" if lang_var.get() in ("все", "") else lang_var.get())
+
+            def work():
+                try:
+                    found = local_voice.search_community(query)
+                    msgs.put(("community", found))
+                    msgs.put(("status", f"Найдено сторонних голосов: {len(found)}"))
+                except Exception as exc:
+                    msgs.put(("status", "Поиск не удался: " + str(exc)[:200]))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def selected():
+            if not lst.curselection():
+                return None
+            return state["shown"][lst.curselection()[0]]
+
+        def download():
+            v = selected()
+            if v is None or not v.files:
+                return
+            cancel = threading.Event()
+            state["cancel"] = cancel
+
+            def progress(done, total):
+                if total:
+                    msgs.put(("progress", done * 100 / total))
+                msgs.put(("status", f"Скачиваю {v.key}: {done / 2**20:.1f}" + (f" из {total / 2**20:.1f} МБ" if total else " МБ")))
+
+            def work():
+                try:
+                    local_voice.download_voice(v, core.HOME, progress, cancel)
+                    msgs.put(("progress", 100))
+                    msgs.put(("status", f"Голос {v.key} скачан и выбран."))
+                    msgs.put(("refresh", PIPER_PREFIX + v.key))
+                except Exception as exc:
+                    msgs.put(("status", "Ошибка загрузки: " + str(exc)[:200]))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def listen():
+            v = selected()
+            if v is None:
+                return
+            path = local_voice.installed(core.HOME).get(v.key)
+            if not path:
+                return msgs.put(("status", "Сначала скачайте голос."))
+            msgs.put(("status", "Синтезирую пример…"))
+
+            def work():
+                try:
+                    sample = "Добрый день. Я ваш голосовой ассистент. Все системы работают." if not v.key.startswith("en") else "Good day. All systems are online."
+                    pcm, sr = self.piper.synthesize(sample, path, float(self.cfg.get("tts_rate", 1.0)))
+                    msgs.put(("status", "Воспроизведение…"))
+                    self.player.play(pcm, sr)
+                    msgs.put(("status", "Готово."))
+                except Exception as exc:
+                    msgs.put(("status", "Piper: " + str(exc)[:200]))
+
+            threading.Thread(target=work, daemon=True).start()
+
+        def choose():
+            v = selected()
+            if v is not None and v.key in local_voice.installed(core.HOME) and voice_var is not None:
+                voice_var.set(PIPER_PREFIX + v.key)
+                msgs.put(("status", "Выбран голос " + v.key + ". Не забудьте «Сохранить» в настройках."))
+
+        def delete():
+            v = selected()
+            if v is not None and v.key in local_voice.installed(core.HOME) and messagebox.askyesno("Голос", f"Удалить {v.key}?", parent=w):
+                local_voice.remove_voice(v.key, core.HOME)
+                fill()
+
+        button(row, "⬇ Скачать", download, True).pack(side="left")
+        button(row, "▶ Прослушать", listen).pack(side="left", padx=4)
+        button(row, "Выбрать", choose).pack(side="left")
+        button(row, "Найти в интернете", search_online).pack(side="left", padx=4)
+        button(row, "Удалить", delete).pack(side="right")
+        button(row, "Обновить каталог", lambda: load_catalog(True)).pack(side="right", padx=4)
+        lang_var.trace_add("write", fill)
+        q.trace_add("write", fill)
+        w.protocol("WM_DELETE_WINDOW", lambda: (state["cancel"] and state["cancel"].set(), w.destroy()))
+        load_catalog()
+        pump()
 
     def _build_ui(self):
         self._setup_styles()
-        hdr = tk.Frame(self.root, bg=BG_PANEL, padx=16, pady=14)
+        hdr = tk.Frame(self.root, bg=BG_PANEL, padx=18, pady=12)
         hdr.pack(fill="x")
-        logo = tk.Canvas(hdr, width=54, height=54, bg=BG_PANEL, highlightthickness=0)
+        tk.Frame(self.root, bg=BORDER, height=1).pack(fill="x")
+        logo = tk.Canvas(hdr, width=48, height=48, bg=BG_PANEL, highlightthickness=0)
         logo.pack(side="left", padx=(0, 12))
         for i in range(3):
             for inset, color in [(2, CYAN_DIM), (8, CYAN)]:
                 logo.create_arc(
-                    inset,
-                    inset,
-                    54 - inset,
-                    54 - inset,
-                    start=i * 120 + inset * 4,
-                    extent=100,
-                    outline=color,
-                    width=2,
-                    style="arc",
+                    inset, inset, 48 - inset, 48 - inset,
+                    start=i * 120 + inset * 4, extent=100, outline=color, width=2, style="arc",
                 )
-        logo.create_text(27, 26, text="J", font=(UI_FONT, 15, "bold"), fill=TEXT_MAIN)
-        button(hdr, "Настройки", self.settings).pack(side="right")
-        button(hdr, "+  Чат", self.clear_chat).pack(side="right", padx=6)
+        logo.create_text(24, 23, text=(self.name()[:1] or "J").upper(), font=(UI_FONT, 14, "bold"), fill=TEXT_MAIN)
+        self.settings_btn = button(hdr, "⚙  Настройки", self.settings)
+        self.settings_btn.pack(side="right")
+        button(hdr, "＋  Новый чат", self.clear_chat).pack(side="right", padx=6)
+        self.pin_btn = tk.Label(hdr, text="◉", bg=BG_PANEL, fg=TEXT_DIM, font=(UI_FONT, 12), cursor="hand2")
+        self.pin_btn.pack(side="right", padx=6)
+        self.pin_btn.bind("<Button-1>", lambda e: self.topmost_var.set(not self.topmost_var.get()))
         head = tk.Frame(hdr, bg=BG_PANEL)
         head.pack(side="left", fill="x", expand=True)
-        tk.Label(
-            head,
-            text="J A R V I S",
-            bg=BG_PANEL,
-            fg=TEXT_MAIN,
-            font=(UI_FONT, 15, "bold"),
-        ).pack(anchor="w")
+        self.title_lbl = tk.Label(head, text=self.title_name(), bg=BG_PANEL, fg=TEXT_MAIN, font=(UI_FONT, 15, "bold"))
+        self.title_lbl.pack(anchor="w")
         self.status_dot = tk.Label(head, text="●", bg=BG_PANEL)
         self.status_dot.pack(side="left")
         self.status_lbl = tk.Label(head, bg=BG_PANEL, font=(UI_FONT, 9))
@@ -1318,7 +1699,7 @@ class JarvisApp:
             add="+",
         )
         # ---- Лента чата ----
-        chat_wrap = tk.Frame(self.root, bg=BG_PANEL)
+        chat_wrap = tk.Frame(self.root, bg=BG_PANEL, highlightthickness=1, highlightbackground=BORDER)
         chat_wrap.pack(side=tk.TOP, fill=tk.BOTH, expand=True, padx=14, pady=(10, 0))
         self.log = tk.Text(
             chat_wrap,
@@ -1340,52 +1721,25 @@ class JarvisApp:
             selectforeground="white",
             inactiveselectbackground=CYAN_DIM,
         )
-        sb = ttk.Scrollbar(
-            chat_wrap,
-            orient="vertical",
-            command=self.log.yview,
-            style="Jarvis.Vertical.TScrollbar",
-        )
+        sb = ttk.Scrollbar(chat_wrap, orient="vertical", command=self.log.yview, style="Jarvis.Vertical.TScrollbar")
         self.log.configure(yscrollcommand=sb.set)
         sb.pack(side=tk.RIGHT, fill=tk.Y)
         self.log.pack(side=tk.LEFT, fill=tk.BOTH, expand=True)
-
-        self.log.tag_config(
-            "jarvis", foreground=CYAN, font=(UI_FONT, 10, "bold"), spacing1=8
-        )
-        self.log.tag_config(
-            "user", foreground=GREEN, font=(UI_FONT, 10, "bold"), spacing1=8
-        )
-        self.log.tag_config(
-            "sys",
-            foreground=GOLD,
-            font=(UI_FONT, 9, "italic"),
-            lmargin1=10,
-            lmargin2=10,
-        )
-        self.log.tag_config(
-            "err", foreground=RED, font=(UI_FONT, 10), lmargin1=10, lmargin2=10
-        )
-        self.log.tag_config("time", foreground=TEXT_DIM, font=(UI_FONT, 8))
-        self.log.tag_config("body", lmargin1=10, lmargin2=10)
+        self._style_log()
 
         row = tk.Frame(dock, bg=BG_DARK)
         row.pack(fill="x", pady=(0, 8))
-        self.attach_btn = button(row, "+  Файл", self.attach)
+        self.attach_btn = button(row, "＋  Файл", self.attach)
         self.attach_btn.pack(side="left")
-        button(row, "Состояние ПК", self.pc).pack(side="left", padx=5)
-        button(row, "Копировать", self.copy).pack(side="left")
+        button(row, "▣  Состояние ПК", self.pc).pack(side="left", padx=5)
+        button(row, "⧉  Копировать", self.copy).pack(side="left")
         self.stop_btn = button(row, "Стоп  ·  Esc", self.stop)
         self.stop_btn.pack(side="right")
-        self.attachment = tk.Label(
-            dock, bg=BG_DARK, fg=GOLD, font=(UI_FONT, 9), anchor="w", cursor="hand2"
-        )
+        self.attachment = tk.Label(dock, bg=BG_DARK, fg=GOLD, font=(UI_FONT, 9), anchor="w", cursor="hand2")
         self.attachment.bind("<Button-1>", lambda e: self.detach())
         self.level_canvas = tk.Canvas(dock, height=3, bg=BG_DARK, highlightthickness=0)
         self.level_canvas.pack(fill="x")
-        box = tk.Frame(
-            dock, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER
-        )
+        box = tk.Frame(dock, bg=BG_CARD, highlightthickness=1, highlightbackground=BORDER, highlightcolor=CYAN)
         box.pack(fill="x", pady=(0, 9))
         self.entry = tk.Text(
             box,
@@ -1412,25 +1766,33 @@ class JarvisApp:
         self.mic_btn.pack(side="right", padx=6)
         self.live_btn = button(bar, "Разговор · F4", self.toggle_live, True)
         self.live_btn.pack(side="left")
-        self.root.bind("<F4>", lambda e: self.toggle_live())
         row = tk.Frame(dock, bg=BG_DARK)
         row.pack(fill="x")
         for label, v in [
             ("Озвучка", self.voice_reply_var),
             ("Поверх окон", self.topmost_var),
         ]:
-            ToggleSwitch(row, v, BG_DARK).pack(side="left")
-            tk.Label(row, text=label, bg=BG_DARK, fg=TEXT_DIM, font=(UI_FONT, 9)).pack(
-                side="left", padx=(6, 14)
-            )
-        self.saved = tk.Label(
-            row, text="Настройки", bg=BG_DARK, fg=TEXT_DIM, font=(UI_FONT, 9)
-        )
+            ToggleSwitch(row, v, BG_DARK, on_color=CYAN).pack(side="left")
+            tk.Label(row, text=label, bg=BG_DARK, fg=TEXT_DIM, font=(UI_FONT, 9)).pack(side="left", padx=(6, 14))
+        self.saved = tk.Label(row, text="Настройки", bg=BG_DARK, fg=TEXT_DIM, font=(UI_FONT, 9))
         self.saved.pack(side="right")
-        self.root.bind("<Escape>", lambda e: self.stop())
-        self.root.bind("<F2>", lambda e: self.toggle_recording())
-        self.root.bind("<Control-l>", lambda e: self.clear_chat())
         self.entry.focus_set()
+
+    def _style_log(self):
+        """Стили ленты: заголовки, «пузыри» сообщений, ссылки на голосовые."""
+        size = int(self.size.get()) if str(self.size.get()).isdigit() else 11
+        bubbles = self.cfg.get("bubbles", True)
+        user_bg = _mix(BG_PANEL, GREEN, 0.10) if bubbles else BG_PANEL
+        bot_bg = _mix(BG_PANEL, CYAN, 0.06) if bubbles else BG_PANEL
+        self.log.tag_config("jarvis", foreground=CYAN, font=(UI_FONT, size - 1, "bold"), spacing1=10)
+        self.log.tag_config("user", foreground=GREEN, font=(UI_FONT, size - 1, "bold"), spacing1=10, justify="right")
+        self.log.tag_config("sys", foreground=GOLD, font=(UI_FONT, max(8, size - 2), "italic"), lmargin1=10, lmargin2=10)
+        self.log.tag_config("err", foreground=RED, font=(UI_FONT, size - 1), lmargin1=10, lmargin2=10)
+        self.log.tag_config("time", foreground=TEXT_DIM, font=(UI_FONT, max(7, size - 3)))
+        self.log.tag_config("body", lmargin1=12, lmargin2=12, rmargin=40, background=bot_bg, spacing3=4)
+        self.log.tag_config("ubody", lmargin1=60, lmargin2=60, rmargin=8, background=user_bg, spacing3=4)
+        self.log.tag_config("link", foreground=CYAN, underline=True, font=(UI_FONT, max(8, size - 1), "bold"))
+        self.log.tag_raise("link")
 
     def enter(self, e):
         if e.state & 1:
@@ -1485,7 +1847,7 @@ class JarvisApp:
             filetypes=[
                 (
                     "Документы, изображения, голос",
-                    "*.txt *.md *.csv *.py *.docx *.png *.jpg *.jpeg *.pdf *.mp3 *.wav *.ogg *.m4a *.webm",
+                    "*.txt *.md *.csv *.py *.docx *.png *.jpg *.jpeg *.pdf *.mp3 *.wav *.ogg *.oga *.opus *.m4a *.webm *.flac",
                 )
             ],
         )
@@ -1495,9 +1857,13 @@ class JarvisApp:
             self.attachment.pack(fill="x", before=self.level_canvas)
 
     def _file_part(self, path):
-        if not path.is_file() or path.stat().st_size > 5 * 1024 * 1024:
-            raise ValueError()
         ext = path.suffix.lower()
+        limit = 25 if ext in (".wav", ".mp3", ".ogg", ".oga", ".opus", ".m4a", ".webm", ".flac") else 5
+        if not path.is_file() or path.stat().st_size > limit * 1024 * 1024:
+            raise ValueError()
+        if ext in (".oga", ".opus", ".flac"):
+            # Голосовые Telegram/WhatsApp: перекодируем в WAV 16 кГц для любого распознавателя
+            return types.Part.from_bytes(data=audio_io.to_wav16k(path.read_bytes(), ext), mime_type="audio/wav")
         mime = {
             ".wav": "audio/wav",
             ".ogg": "audio/ogg",
@@ -1534,19 +1900,14 @@ class JarvisApp:
         text = self.entry.get("1.0", "end-1c").strip()
         if not text and self.file is None:
             return
-        if not self.keys and self.file and self.file.suffix.lower() != ".wav":
+        AUDIO_EXT = (".wav", ".mp3", ".ogg", ".oga", ".opus", ".m4a", ".webm", ".flac")
+        if not self.keys and self.file and self.file.suffix.lower() not in AUDIO_EXT:
             return messagebox.showwarning(
-                "Вложение", "Без API доступен только WAV с голосовой командой."
+                "Вложение", "Без API можно отправить только голосовое сообщение (аудиофайл)."
             )
         payload = text
         if self.file:
-            audio = self.file.suffix.lower() in (
-                ".wav",
-                ".mp3",
-                ".ogg",
-                ".m4a",
-                ".webm",
-            )
+            audio = self.file.suffix.lower() in AUDIO_EXT
             if audio and text:
                 return messagebox.showwarning(
                     "Голос",
@@ -1567,12 +1928,12 @@ class JarvisApp:
             except Exception:
                 return messagebox.showwarning(
                     "Вложение",
-                    "Нужен доступный файл до 5 МБ: MP3, OGG, M4A, WAV, WEBM, PDF, PNG, JPEG, DOCX или текст UTF-8 до 100 000 знаков.",
+                    "Нужен доступный файл до 25 МБ (аудио) или 5 МБ: MP3, OGG/OPUS, M4A, WAV, WEBM, FLAC, PDF, PNG, JPEG, DOCX или текст UTF-8.",
                 )
             if audio:
-                name = self.file.name
+                name, path = self.file.name, self.file
                 self.detach()
-                return self.submit(part, "Голосовое сообщение · " + name)
+                return self.submit(part, "♪ Голосовое сообщение · " + name, audio=path)
             text = text or "Кратко изложи главное из вложения."
             payload = [part, text]
             text += "\n+ " + self.file.name
@@ -1592,15 +1953,16 @@ class JarvisApp:
         else:
             self.ready()
 
-    def submit(self, payload, display):
+    def submit(self, payload, display, audio=None):
         if self.busy:
             return
         self._stop_audio()
+        self._reply_audio = {}
         self.busy = True
         self.cancel = threading.Event()
         self.send_btn.config(state="disabled")
         self.mic_btn.config(state="disabled")
-        self.append_log("ВЫ", display, "user")
+        self.append_log("ВЫ", display, "user", audio=audio)
         self.set_status(
             (
                 "Распознаю голос…"
@@ -1626,7 +1988,7 @@ class JarvisApp:
                     if self.cancel.is_set():
                         break
                     if not parts:
-                        self.root.after(0, self._log_header, "J A R V I S", "jarvis")
+                        self.root.after(0, self._log_header, self.title_name(), "jarvis")
                     parts.append(chunk)
                     self.root.after(0, self._log_insert, chunk, "body")
                     if self.assistant.pc_reply:
@@ -1727,8 +2089,65 @@ class JarvisApp:
                 return False
         return bool(result and result[0])
 
+    def _flush_reply_audio(self, gen=None):
+        """Сохраняет озвученный ответ в WAV и добавляет в ленту ссылку «▶ прослушать»."""
+        if self._tts_pending:
+            return
+        items = []
+        for g in sorted(self._reply_audio):
+            items += self._reply_audio[g]
+        self._reply_audio = {}
+        if not items or not self.cfg.get("save_voice_messages", True):
+            return
+        rate = items[0][1]
+        try:
+            import numpy as np
+
+            pcm = np.concatenate([audio_io.resample(p, r, rate) for p, r in items])
+            path = self._voice_path("reply")
+            path.write_bytes(audio_io.wav_bytes(pcm, rate))
+            self._insert_audio_link(path, f"▶ прослушать ответ ({audio_io.duration(pcm, rate):.1f} с)")
+        except Exception as exc:
+            self._voice_error("ГОЛОС", "Не удалось сохранить ответ: " + str(exc)[:120])
+
+    def _voice_path(self, kind):
+        folder = core.HOME / "voice"
+        folder.mkdir(parents=True, exist_ok=True)
+        old = sorted(folder.glob("*.wav"))
+        for f in old[:-200]:  # храним последние 200 голосовых
+            f.unlink(missing_ok=True)
+        return folder / f"{datetime.datetime.now():%Y%m%d-%H%M%S-%f}-{kind}.wav"
+
+    def _insert_audio_link(self, path, text):
+        self._audio_links += 1
+        tag = f"audio{self._audio_links}"
+        self.log.tag_config(tag)
+        self.log.tag_bind(tag, "<Button-1>", lambda e, p=Path(path): self.play_voice_file(p))
+        self.log.tag_bind(tag, "<Enter>", lambda e: self.log.config(cursor="hand2"))
+        self.log.tag_bind(tag, "<Leave>", lambda e: self.log.config(cursor="arrow"))
+        self._log_insert("   " + text + "\n\n", "link", tag)
+
+    def play_voice_file(self, path):
+        """Воспроизводит сохранённое голосовое сообщение (своё или ответ)."""
+        if not Path(path).exists():
+            return self.append_log("", "Файл голосового сообщения удалён.", "sys")
+        self._stop_audio()
+
+        def work():
+            try:
+                self.playing = self._tts_gen
+                self.player.play_file(path)
+            except Exception as exc:
+                self._voice_error("ГОЛОС", "Не удалось воспроизвести: " + str(exc)[:200])
+            finally:
+                self.playing = None
+
+        threading.Thread(target=work, daemon=True).start()
+
     def finish(self, answer, error):
         self.busy = False
+        if not self._tts_pending:
+            self.root.after(300, self._flush_reply_audio)
         self.send_btn.config(state="normal")
         self.mic_btn.config(state="normal")
         if answer:
@@ -1787,12 +2206,16 @@ class JarvisApp:
         self._log_insert("   " + datetime.datetime.now().strftime("%H:%M"), "time")
         self._log_insert("\n")
 
-    def append_log(self, prefix: str, text: str, tag: str = "") -> None:
+    def append_log(self, prefix: str, text: str, tag: str = "", audio=None) -> None:
         def _do() -> None:
             if prefix:
                 self._log_header(prefix, tag)
-            body_tag = tag if tag in ("err", "sys") else "body"
-            self._log_insert(text + "\n\n", body_tag)
+            body_tag = tag if tag in ("err", "sys") else "ubody" if tag == "user" else "body"
+            self._log_insert(text + "\n", body_tag)
+            if not audio:
+                self._log_insert("\n")
+            if audio:
+                self._insert_audio_link(audio, "▶ прослушать")
 
         self.root.after(0, _do)
 
@@ -1825,6 +2248,10 @@ class JarvisApp:
                 out.abort()
             except Exception:
                 pass
+        try:
+            self.player.stop()
+        except Exception:
+            pass
         if getattr(self, "_mp3_playing", False):
             ctypes.windll.winmm.mciSendStringW("close jvoice", None, 0, None)
         try:
@@ -1859,6 +2286,13 @@ class JarvisApp:
                     break
 
     def _play_audio_bytes(self, data):
+        try:
+            samples, rate = audio_io.decode(data, "mp3")
+        except Exception:
+            samples = None
+        if samples is not None:
+            self.player.play(samples, rate)
+            return
         with tempfile.NamedTemporaryFile(suffix=".mp3", delete=False) as f:
             p = Path(f.name)
             f.write(data)
@@ -1982,7 +2416,10 @@ class JarvisApp:
             if gen != self._tts_gen:
                 return
             self._tts_pending = max(0, self._tts_pending - 1)
+            done = self._tts_pending == 0
         self.root.after(0, self._refresh_speaking_ui)
+        if done and not self.busy:
+            self.root.after(0, self._flush_reply_audio, gen)
 
     def _voice_error(self, label: str, msg: str) -> None:
         """Пишет ошибку голоса в чат, но не чаще раза в 20 секунд (без спама)."""
@@ -2004,11 +2441,67 @@ class JarvisApp:
             finally:
                 self._tts_audio_q.put((gen, "end", None))
 
+    def _audio_item(self, gen, data):
+        """MP3/WAV-байты → декодированный PCM (для громкости, остановки и сохранения)."""
+        try:
+            pcm, sr = audio_io.decode(data, "mp3")
+            return (gen, "pcm16", (pcm, sr))
+        except Exception:
+            return (gen, "mp3", data)
+
+    def _piper_path(self, selected):
+        have = local_voice.installed(core.HOME)
+        if selected.startswith(PIPER_PREFIX):
+            key = selected[len(PIPER_PREFIX):]
+            if key in have:
+                return have[key]
+        lang = self.cfg.get("language", "ru")[:2]
+        prefer = [k for k in have if k.lower().startswith(lang)] or list(have)
+        if prefer:
+            return have[sorted(prefer)[0]]
+        self._auto_download_voice(lang)
+        return None
+
+    def _auto_download_voice(self, lang):
+        """Первый запуск: сам находит и скачивает бесплатный голос Piper для языка."""
+        if self._piper_downloading or os.environ.get("JARVIS_OFFLINE"):
+            return
+        self._piper_downloading = True
+
+        def work():
+            try:
+                voices = local_voice.fetch_catalog(core.HOME)
+                info = local_voice.default_voice_for(lang, voices)
+                if info is None:
+                    raise RuntimeError("в каталоге нет голоса для языка " + lang)
+                self.append_log("ГОЛОС", f"Скачиваю локальный нейроголос {info.key} ({info.size / 2**20:.0f} МБ, один раз). Пока говорю голосом Windows.", "sys")
+                local_voice.download_voice(info, core.HOME)
+                self.append_log("ГОЛОС", f"Голос {info.key} установлен. Дальше ответы звучат локальным нейроголосом.", "sys")
+            except Exception as exc:
+                self.append_log("ГОЛОС", "Не удалось скачать голос Piper: " + str(exc)[:200] + ". Настройки → Голос → «Скачать голоса…».", "err")
+            finally:
+                self._piper_downloading = False
+
+        threading.Thread(target=work, daemon=True).start()
+
     def _synth_sentence(self, gen: int, text: str, selected: str) -> None:
         aq = self._tts_audio_q
+        rate = float(self.cfg.get("tts_rate", 1.0) or 1.0)
+        if selected == PIPER_AUTO or selected.startswith(PIPER_PREFIX):
+            try:
+                path = self._piper_path(selected)
+                if path is None:
+                    aq.put((gen, "sapi", text))
+                    return
+                pcm, sr = self.piper.synthesize(text, path, rate, int(self.cfg.get("piper_speaker", 0) or 0))
+                aq.put((gen, "pcm16", (pcm, sr)))
+            except Exception as exc:
+                self._voice_error("ГОЛОС (Piper)", f"{exc}. Использую голос Windows.")
+                aq.put((gen, "sapi", text))
+            return
         if selected in (net.TTS, net.ELEVEN):
             try:
-                aq.put((gen, "mp3", net.speech(selected, self.cfg, self.vault, text)))
+                aq.put(self._audio_item(gen, net.speech(selected, self.cfg, self.vault, text)))
             except Exception as exc:
                 self._voice_error(
                     "ОЗВУЧКА",
@@ -2026,13 +2519,7 @@ class JarvisApp:
             return
         if selected.startswith("OpenAI:"):
             try:
-                aq.put(
-                    (
-                        gen,
-                        "mp3",
-                        conversation.speak(self.oa_key, text, selected.split()[1]),
-                    )
-                )
+                aq.put(self._audio_item(gen, conversation.speak(self.oa_key, text, selected.split()[1], rate)))
             except Exception as exc:
                 self._voice_error(
                     "Озвучка",
@@ -2061,7 +2548,7 @@ class JarvisApp:
                     return
                 audio = self._synth_fish_audio(text)
                 if audio:
-                    aq.put((gen, "mp3", audio))
+                    aq.put(self._audio_item(gen, audio))
                     return
             except Exception as e:
                 if gen != self._tts_gen:
@@ -2082,8 +2569,13 @@ class JarvisApp:
             if selected.startswith("edge:"):
                 edge_voice = selected.split()[1]
 
+            pct = int(round((rate * 1.12 - 1) * 100))
+            vol = int(self.cfg.get("tts_volume", 100)) - 100
+
             async def _synth() -> bytes:
-                comm = edge_tts.Communicate(text, edge_voice, rate="+12%")
+                comm = edge_tts.Communicate(
+                    text, edge_voice, rate=f"{pct:+d}%", volume=f"{max(-90, min(0, vol)):+d}%"
+                )
                 chunks = []
                 async for chunk in comm.stream():
                     if chunk["type"] == "audio":
@@ -2092,7 +2584,7 @@ class JarvisApp:
 
             audio_bytes = asyncio.run(_synth())
             if audio_bytes:
-                aq.put((gen, "mp3", audio_bytes))
+                aq.put(self._audio_item(gen, audio_bytes))
                 return
         except Exception as e:
             if gen == self._tts_gen:
@@ -2128,7 +2620,8 @@ class JarvisApp:
                 ):
                     engine.setProperty("voice", v.id)
                     break
-            engine.setProperty("rate", 185)
+            engine.setProperty("rate", int(185 * float(self.cfg.get("tts_rate", 1.0) or 1.0)))
+            engine.setProperty("volume", max(0.0, min(1.0, int(self.cfg.get("tts_volume", 100)) / 100)))
             engine.say(text)
             engine.runAndWait()
             engine.stop()
@@ -2177,7 +2670,7 @@ class JarvisApp:
                 primed = False
                 close_out(abort=True)
             try:
-                if kind in ("mp3", "pcm", "sapi"):
+                if kind in ("mp3", "pcm", "sapi", "pcm16"):
                     self.playing = gen
                 if kind == "warm":
                     if out is None:
@@ -2193,6 +2686,10 @@ class JarvisApp:
                             out.write(bytes(prebuf))
                             prebuf.clear()
                             primed = True
+                elif kind == "pcm16":
+                    pcm, sr = payload
+                    self._reply_audio.setdefault(gen, []).append((pcm, sr))
+                    self.player.play(pcm, sr)
                 elif kind == "mp3":
                     self._play_audio_bytes(payload)
                 elif kind == "sapi":
@@ -2219,7 +2716,7 @@ class JarvisApp:
     def end_live(self):
         self.live = False
         self.live_token += 1
-        self.live_btn.config(text="Разговор · F4")
+        self.live_btn.config(text="Разговор · " + self.hotkey_label("talk"))
         self.gate = None
 
     def toggle_live(self):
@@ -2264,19 +2761,23 @@ class JarvisApp:
                 else ""
             )
         )
-        if not messagebox.askokcancel(
+        if not self.cfg.get("live_confirmed") and not messagebox.askokcancel(
             "Начать голосовой чат?",
             info
-            + "\n\nПосле паузы отправляю фразу и снова слушаю после ответа. Vosk и Windows работают на ПК. Остальные сервисы получают аудио или текст; API может быть платным. Синтетический голос.\n\nEsc или F4 — выйти. Автостоп через 60 с тишины, 15 мин или 30 реплик.",
+            + "\n\nПосле паузы отправляю фразу и снова слушаю после ответа. Whisper, Vosk, Piper и Windows работают на ПК. Остальные сервисы получают аудио или текст; API может быть платным.\n\n"
+            + self.hotkey_label("stop") + " или " + self.hotkey_label("talk")
+            + " — выйти. Автостоп через 60 с тишины, 15 мин или 30 реплик. Это окно больше не появится.",
             default="cancel",
             parent=self.root,
         ):
             return
+        if not self.cfg.get("live_confirmed"):
+            self._save_config({"live_confirmed": True})
         self.live_token += 1
         self.live = True
         self.deadline = time.monotonic() + 900
         self.turns = 0
-        self.live_btn.config(text="Завершить · F4")
+        self.live_btn.config(text="Завершить · " + self.hotkey_label("talk"))
         self._start_recording()
 
     def resume_live(self, token):
@@ -2317,7 +2818,21 @@ class JarvisApp:
         ):
             self._start_recording()
 
+    def _mic_idle(self):
+        return "Голос · " + self.hotkey_label("record")
+
+    def _input_device(self, sd):
+        """Индекс выбранного микрофона или None (устройство по умолчанию)."""
+        name = self.cfg.get("mic_device") or ""
+        if not name:
+            return None
+        for i, d in enumerate(sd.query_devices()):
+            if d["name"] == name and d.get("max_input_channels", 0) > 0:
+                return i
+        return None
+
     def _start_recording(self) -> None:
+        self.timer = None
         try:
             self._stop_audio()  # не перебиваем пользователя и не пишем голос ассистента в микрофон
             self.audio_frames = []
@@ -2330,27 +2845,38 @@ class JarvisApp:
             self.set_status(
                 "Слушаю · " + self.stt if self.live else "● Запись с микрофона...", RED
             )
-
-            def callback(indata, _frames, _time, _status) -> None:
-                if self.is_recording:
-                    gate = self.gate
-                    if gate is not None:
-                        gate.feed(bytes(indata))
-                    elif not self.live:
-                        self.audio_frames.append(bytes(indata))
-                    self._mic_level = (
-                        max(map(abs, array("h", bytes(indata))), default=0) / 12000
-                    )
-
             import sounddevice as sd
 
+            device = self._input_device(sd) if hasattr(sd, "query_devices") else None
+            channels = 1
             try:
-                sd.check_input_settings(samplerate=16000, channels=1, dtype="int16")
+                sd.check_input_settings(device=device, samplerate=16000, channels=1, dtype="int16")
                 self.sample_rate = 16000
             except Exception:
-                self.sample_rate = int(
-                    sd.query_devices(kind="input")["default_samplerate"]
-                )
+                info = sd.query_devices(device, kind="input") if device is not None else sd.query_devices(kind="input")
+                self.sample_rate = int(info["default_samplerate"])
+                try:
+                    sd.check_input_settings(device=device, samplerate=self.sample_rate, channels=1, dtype="int16")
+                except Exception:
+                    channels = min(2, int(info.get("max_input_channels", 2)) or 2)
+            self._mic_channels = channels
+
+            def callback(indata, _frames, _time, _status) -> None:
+                if not self.is_recording:
+                    return
+                data = bytes(indata)
+                if channels > 1:  # стерео-микрофон → моно
+                    import numpy as np
+
+                    a = np.frombuffer(data, dtype="<i2").reshape(-1, channels).mean(axis=1)
+                    data = a.astype("<i2").tobytes()
+                gate = self.gate
+                if gate is not None:
+                    gate.feed(data)
+                elif not self.live:
+                    self.audio_frames.append(data)
+                self._mic_level = audio_io.peak16(data) / 12000
+
             self.gate = (
                 conversation.Detector(
                     self.sample_rate,
@@ -2360,22 +2886,23 @@ class JarvisApp:
                 if self.live
                 else None
             )
-            self.stream = sd.RawInputStream(
+            kwargs = dict(
                 blocksize=int(self.sample_rate * 0.03),
                 samplerate=self.sample_rate,
-                channels=1,
+                channels=channels,
                 dtype="int16",
                 callback=callback,
             )
+            if device is not None:
+                kwargs["device"] = device
+            self.stream = sd.RawInputStream(**kwargs)
             self.stream.start()
             self.timer = self.root.after(60000, self.record_limit)
             self._poll_mic_level()
         except Exception as e:
             self.end_live()
             self.is_recording = False
-            self.mic_btn.config(
-                text=MIC_IDLE_TEXT, bg=CYAN_DIM, activebackground=CYAN_DIM
-            )
+            self.mic_btn.config(text=self._mic_idle(), bg=BG_CARD, activebackground=CYAN_DIM)
             self.ready()
             if self.stream is not None:
                 try:
@@ -2384,7 +2911,10 @@ class JarvisApp:
                     pass
                 self.stream = None
             self.append_log(
-                "МИКРОФОН", "Проверь микрофон и разрешения Windows. " + str(e), "err"
+                "МИКРОФОН",
+                "Не удалось включить микрофон. Проверь подключение, выбор микрофона (Настройки → Разговор) "
+                "и разрешение «Параметры Windows → Конфиденциальность → Микрофон → классические приложения». " + str(e),
+                "err",
             )
 
     def record_limit(self):
@@ -2430,7 +2960,12 @@ class JarvisApp:
         self.mic_job = self.root.after(50, self._poll_mic_level)
 
     def _stop_and_send_recording(self, discard=False) -> None:
-        self.root.after_cancel(self.timer)
+        if getattr(self, "timer", None):
+            try:
+                self.root.after_cancel(self.timer)
+            except Exception:
+                pass
+            self.timer = None
         if getattr(self, "mic_job", None):
             self.root.after_cancel(self.mic_job)
         self.level_canvas.delete("all")
@@ -2443,7 +2978,7 @@ class JarvisApp:
         except Exception:
             pass
 
-        self.mic_btn.config(text=MIC_IDLE_TEXT, bg=CYAN_DIM, activebackground=CYAN_DIM)
+        self.mic_btn.config(text=self._mic_idle(), bg=BG_CARD, activebackground=CYAN_DIM)
 
         if discard or not self.audio_frames:
             self.audio_frames = []
@@ -2452,21 +2987,40 @@ class JarvisApp:
 
         audio = b"".join(self.audio_frames)
         self.audio_frames = []
-        buf = io.BytesIO()
-        with wave.open(buf, "wb") as wf:
-            wf.setnchannels(1)
-            wf.setsampwidth(2)
-            wf.setframerate(self.sample_rate)
-            wf.writeframes(audio)
+        seconds = len(audio) / 2 / max(1, self.sample_rate)
+        if seconds < 0.25:
+            self.ready()
+            return self.append_log("", "Слишком короткая запись — ничего не отправлено.", "sys")
+        # Всегда отдаём распознавателю WAV PCM16 mono 16 кГц, независимо от частоты микрофона.
+        import numpy as np
+
+        pcm16k = audio_io.resample(np.frombuffer(audio, dtype="<i2"), self.sample_rate, 16000)
+        data = audio_io.wav_bytes(pcm16k, 16000)
+        path = None
+        if self.cfg.get("save_voice_messages", True):
+            try:
+                path = self._voice_path("user")
+                path.write_bytes(data)
+            except OSError:
+                path = None
         self.submit(
-            types.Part.from_bytes(data=buf.getvalue(), mime_type="audio/wav"),
-            "Голосовое сообщение",
+            types.Part.from_bytes(data=data, mime_type="audio/wav"),
+            f"♪ Голосовое сообщение · {seconds:.1f} с",
+            audio=path,
         )
 
 
 def main():
+    if not sysint.single_instance():
+        r = tk.Tk()
+        r.withdraw()
+        messagebox.showinfo("JARVIS", "JARVIS уже запущен. Второй экземпляр мог бы перезаписать настройки.")
+        r.destroy()
+        return
     root = tk.Tk()
-    JarvisApp(root)
+    app = JarvisApp(root)
+    if "--autostart" in sys.argv and app.cfg.get("start_minimized"):
+        root.iconify()
     root.mainloop()
 
 

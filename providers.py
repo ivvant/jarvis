@@ -7,6 +7,7 @@ from desktop import StopTask
 
 CLAUDE = "Claude"
 CUSTOM = "Свой API"
+CHATGPT = "ChatGPT (веб)"
 ELEVEN = "ElevenLabs"
 TTS = "Свой TTS"
 CHAT_URL = "https://openrouter.ai/api/v1"
@@ -15,12 +16,21 @@ MODEL = "openai/gpt-4.1-mini"
 CLAUDE_MODEL = "claude-sonnet-4-6"
 
 
+LOCAL_HTTP = re.compile(r"http://(?:localhost|127\.0\.0\.1)(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.~-]+)*")
+
+
+def is_local(url):
+    """Локальный сервер (Ollama, LM Studio): http://localhost:11434/v1 — ключ не обязателен."""
+    return bool(LOCAL_HTTP.fullmatch((url or "").strip().rstrip("/")))
+
+
 def base(value):
     raw = value.strip().rstrip("/")
     if (
         len(raw) > 380
-        or not re.fullmatch(
-            r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.~-]+)*", raw
+        or not (
+            re.fullmatch(r"https://[A-Za-z0-9.-]+(?::[0-9]{1,5})?(?:/[A-Za-z0-9_.~-]+)*", raw)
+            or LOCAL_HTTP.fullmatch(raw)
         )
         or any(p in [".", ".."] for p in raw.split("/"))
     ):
@@ -53,6 +63,8 @@ def save_binding(vault, slot, url, new):
 
 
 def post(url, key, body, kind="chat"):
+    if not key and is_local(url.rsplit("/", 2)[0]):
+        key = "local"
     if not key:
         raise StopTask("Нет ключа для выбранного сервиса. Проверь настройки API.")
     headers = {"Authorization": "Bearer " + key}

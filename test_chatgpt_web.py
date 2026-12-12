@@ -75,6 +75,14 @@ with tempfile.TemporaryDirectory() as tmp:
     # Новый экземпляр (как после перезапуска приложения) — сессия сохранена в профиле.
     web2 = chatgpt_web.ChatGPTWeb(Path(tmp), url, browser="chromium", show=False)
     assert web2.status() is True, "сессия не сохранилась между запусками"
+    # Regression: a user may close the visible window or Chromium may close the
+    # page. A subsequent status/ask must reopen the persistent context, not reuse
+    # Playwright's stale page and raise "Target page, context or browser has been closed".
+    web2._call(lambda: web2._page.close())
+    assert web2.status() is True, "закрытая страница не восстановилась с сохранённой сессией"
+    # Also simulate a browser/context crash or external shutdown.
+    web2._call(lambda: web2._ctx.close())
+    assert web2.status() is True, "закрытый контекст не восстановился с сохранённой сессией"
     web2.close()
     print("chatgpt web OK:", answer, f"({len(deltas)} фрагментов, {time.time() - t:.1f} c)")
 server.shutdown()

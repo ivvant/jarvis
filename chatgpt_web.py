@@ -109,8 +109,19 @@ class ChatGPTWeb:
         return ["msedge", "chrome", "chromium"] if os.name == "nt" else ["chrome", "chromium", "msedge"]
 
     def _open(self, visible: bool):
+        # A persistent context can outlive its page reference in our object. This
+        # happens when the user closes the ChatGPT window, Chromium crashes, or
+        # the browser is disconnected externally. Reusing that stale page causes
+        # Playwright's "Target page, context or browser has been closed" error.
         if self._ctx is not None and self._headed_visible == visible:
-            return
+            try:
+                if self._page is not None and not self._page.is_closed():
+                    # is_closed() is local state; checking pages also catches a
+                    # disconnected/closed persistent context before reuse.
+                    if self._page in self._ctx.pages:
+                        return
+            except Exception:
+                pass
         self._close_impl()
         if not playwright_available():
             raise ChatGPTError("Не установлен Playwright: pip install playwright")

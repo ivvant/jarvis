@@ -64,7 +64,7 @@ class Check(unittest.TestCase):
                 (folder / "Проект" / "План.txt").read_text("utf8"), "Встреча"
             )
             request = mock.call_args.kwargs
-            self.assertEqual(len(request["config"].tools[0].function_declarations), 10)
+            self.assertEqual(len(request["config"].tools[0].function_declarations), 16)
             self.assertTrue(request["config"].automatic_function_calling.disable)
             self.assertEqual(
                 request["contents"][-1].parts[0].function_response.name, "write_file"

@@ -1,5 +1,9 @@
 """Test an entire turn in Tk with a fake audio device. Never access network or launch processes."""
 
+import os
+os.environ.setdefault("JARVIS_OFFLINE", "1")
+os.environ.setdefault("JARVIS_NO_KEYRING", "1")
+
 import tempfile, tkinter as tk, sys, types
 from unittest.mock import patch
 from pathlib import Path

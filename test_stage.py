@@ -1,5 +1,9 @@
 """UI status and speech checks with no microphone, no real API calls."""
 
+import os
+os.environ.setdefault("JARVIS_OFFLINE", "1")
+os.environ.setdefault("JARVIS_NO_KEYRING", "1")
+
 import tempfile, time, tkinter as tk
 from pathlib import Path
 from unittest.mock import patch

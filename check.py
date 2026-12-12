@@ -1,3 +1,6 @@
+import os
+os.environ.setdefault("JARVIS_OFFLINE", "1")
+os.environ.setdefault("JARVIS_NO_KEYRING", "1")
 import jarvis_app as j
 import jarvis as c
 import tkinter as tk

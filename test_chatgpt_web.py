@@ -9,8 +9,25 @@ import tempfile
 import threading
 import time
 from pathlib import Path
+from unittest.mock import patch
 
 import chatgpt_web
+
+
+class DefaultBrowserTest:
+    def run(self):
+        # Verify the OS URL handler gets the normalized target, without launching
+        # an actual browser in the test environment.
+        with patch.object(chatgpt_web.sys, "platform", "win32"):
+            with patch.object(chatgpt_web.os, "startfile", create=True) as startfile:
+                assert chatgpt_web.open_in_default_browser("chatgpt.com") is True
+                startfile.assert_called_once_with("https://chatgpt.com")
+
+        with patch.object(chatgpt_web.sys, "platform", "linux"):
+            with patch.object(chatgpt_web.webbrowser, "open", return_value=True) as opener:
+                assert chatgpt_web.open_in_default_browser("https://chatgpt.com/") is True
+                opener.assert_called_once_with("https://chatgpt.com", new=2, autoraise=True)
+
 
 PAGE = """<!doctype html><html><body>
 <div id="nav"></div><div id="log"></div>
@@ -56,6 +73,8 @@ class Handler(http.server.BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
+
+DefaultBrowserTest().run()
 
 server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
 threading.Thread(target=server.serve_forever, daemon=True).start()

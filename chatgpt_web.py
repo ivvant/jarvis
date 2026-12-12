@@ -4,11 +4,13 @@
 * Используется Playwright с ПОСТОЯННЫМ профилем в %APPDATA%\\JARVIS\\chatgpt_profile.
   Пользователь один раз входит в свою учётную запись ChatGPT в окне, которое
   открывает JARVIS, — сессия сохраняется между запусками (как в обычном браузере).
-* Браузер: установленный Microsoft Edge или Google Chrome (отдельный профиль
-  автоматизации, ваш основной профиль не трогается) либо встроенный Chromium
-  Playwright (``python -m playwright install chromium``).
-* Пароли и cookies из других браузеров НЕ читаются — это небезопасно и
-  блокируется антивирусами. Вход выполняется только вами в окне JARVIS.
+* Для автоматизации используется управляемый Playwright браузер (отдельный
+  профиль JARVIS), а не обычный браузер Windows по умолчанию.
+* ``open_in_default_browser`` только открывает URL через обработчик ссылок Windows;
+  это отдельное действие. Внешний браузер и профиль JARVIS не связаны, поэтому
+  автоматизация не может читать/отправлять сообщения через ту внешнюю сессию.
+* Пароли и cookies из других браузеров НЕ читаются. Вход для автоматизации
+  выполняется вами в отдельном окне JARVIS.
 
 Все обращения к Playwright идут из одного выделенного потока (требование sync API).
 """
@@ -17,8 +19,10 @@ from __future__ import annotations
 
 import os
 import queue
+import sys
 import threading
 import time
+import webbrowser
 from pathlib import Path
 
 DEFAULT_URL = "https://chatgpt.com"
@@ -52,6 +56,20 @@ def playwright_available() -> bool:
         return True
     except Exception:
         return False
+
+
+def open_in_default_browser(url: str = DEFAULT_URL) -> bool:
+    """Open ChatGPT via Windows' registered URL handler / OS default browser.
+
+    This does not connect the external browser to Playwright or the JARVIS
+    persistent profile. It is deliberately only a convenience for browsing/login.
+    """
+    target = normalize_url(url)
+    if sys.platform == "win32":
+        # ShellExecute follows Windows' current HTTP/HTTPS URL association.
+        os.startfile(target)  # type: ignore[attr-defined]
+        return True
+    return bool(webbrowser.open(target, new=2, autoraise=True))
 
 
 class ChatGPTWeb:

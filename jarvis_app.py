@@ -1218,10 +1218,11 @@ class JarvisApp:
 
         # ------------------------------------------------ ChatGPT
         section(gpt, "ChatGPT через ваш аккаунт")
-        label(gpt, "JARVIS открывает chatgpt.com во встроенном окне браузера с отдельным постоянным профилем. Войдите один раз — сессия сохранится между запусками. Пароли и cookies других браузеров не читаются.", TEXT_DIM)
+        label(gpt, "Кнопка ниже открывает ChatGPT в браузере Windows по умолчанию (как обычная ссылка). Это удобно для просмотра и входа, но JARVIS не управляет этим браузером и не использует его сессию. Для автоматических ответов нужен отдельный вход в управляемом Playwright-окне JARVIS.", TEXT_DIM)
         gpt_url = field(gpt, "Адрес ChatGPT", self.cfg.get("chatgpt_url", core.DEFAULTS["chatgpt_url"]))
         button(gpt, "Адрес по умолчанию", lambda: gpt_url.set(core.DEFAULTS["chatgpt_url"])).pack(anchor="w", pady=(4, 0))
-        gpt_browser = option(gpt, "Браузер для окна ChatGPT", ["auto", "msedge", "chrome", "chromium"], self.cfg.get("chatgpt_browser", "auto"))
+        label(gpt, "Автоматизация ответов использует Chromium/Edge/Chrome, выбранный Playwright (не настройку браузера Windows). Профиль входа отдельный и хранится в %APPDATA%\\JARVIS\\chatgpt_profile.", TEXT_DIM)
+        gpt_browser = option(gpt, "Браузер Playwright для автоматизации", ["auto", "msedge", "chrome", "chromium"], self.cfg.get("chatgpt_browser", "auto"))
         gpt_show = tk.BooleanVar(value=bool(self.cfg.get("chatgpt_show_window", False)))
         self._switch_row(gpt, "Показывать окно ChatGPT во время ответов", gpt_show)
         gpt_status = tk.Label(gpt, bg=BG_CARD, fg=TEXT_DIM, font=(UI_FONT, 9), wraplength=560, justify="left", text="Статус: не проверен")
@@ -1257,9 +1258,21 @@ class JarvisApp:
 
         gpt_row = tk.Frame(gpt, bg=BG_CARD)
         gpt_row.pack(fill="x")
-        button(gpt_row, "Войти в ChatGPT", lambda: gpt_run("login"), True).pack(side="left")
+
+        def open_chatgpt_default():
+            import chatgpt_web
+            try:
+                if chatgpt_web.open_in_default_browser(gpt_url.get().strip() or core.DEFAULTS["chatgpt_url"]):
+                    gpt_status.config(text="ChatGPT открыт в браузере Windows по умолчанию. Этот браузер не подключён к автоматизации JARVIS.", fg=GREEN)
+                else:
+                    gpt_status.config(text="Windows не подтвердил открытие браузера. Проверьте приложение по умолчанию для HTTP/HTTPS.", fg=RED)
+            except Exception as exc:
+                gpt_status.config(text="Не удалось открыть браузер по умолчанию: " + str(exc)[:250], fg=RED)
+
+        button(gpt_row, "Открыть в браузере Windows по умолчанию", open_chatgpt_default, True).pack(side="left")
+        button(gpt, "Войти для автоматизации JARVIS", lambda: gpt_run("login")).pack(anchor="w", pady=(6, 0))
         button(gpt_row, "Проверить вход", lambda: gpt_run("status")).pack(side="left", padx=6)
-        label(gpt, "После входа выберите «ChatGPT (веб)» в разделе Ассистент. Для работы нужен установленный Edge/Chrome или «python -m playwright install chromium». Команды ПК (открыть программу, громкость) по-прежнему выполняются локально.", TEXT_DIM)
+        label(gpt, "После отдельного входа для автоматизации выберите «ChatGPT (веб)» в разделе Ассистент. Браузер Windows по умолчанию открывается лишь для обычного просмотра/входа; JARVIS не может использовать его cookies или управлять его вкладкой. Команды ПК по-прежнему выполняются локально.", TEXT_DIM)
 
         # ------------------------------------------------ Голос
         section(g, "Голос ответа")

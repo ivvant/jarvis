@@ -17,6 +17,7 @@
 
 from __future__ import annotations
 
+import ctypes
 import os
 import queue
 import sys
@@ -59,17 +60,26 @@ def playwright_available() -> bool:
 
 
 def open_in_default_browser(url: str = DEFAULT_URL) -> bool:
-    """Open ChatGPT via Windows' registered URL handler / OS default browser.
-
-    This does not connect the external browser to Playwright or the JARVIS
-    persistent profile. It is deliberately only a convenience for browsing/login.
-    """
+    """Ask the OS URL association to open target; never reports launch as login."""
     target = normalize_url(url)
     if sys.platform == "win32":
-        # ShellExecute follows Windows' current HTTP/HTTPS URL association.
-        os.startfile(target)  # type: ignore[attr-defined]
+        # Use ShellExecuteW explicitly. os.startfile returns None even when it
+        # fails to launch, so callers cannot distinguish a no-op from success.
+        shell = ctypes.windll.shell32.ShellExecuteW
+        shell.argtypes = [ctypes.c_void_p, ctypes.c_wchar_p, ctypes.c_wchar_p,
+                          ctypes.c_wchar_p, ctypes.c_wchar_p, ctypes.c_int]
+        shell.restype = ctypes.c_void_p
+        result = shell(None, "open", target, None, None, 1)
+        code = int(result or 0)
+        if code <= 32:
+            raise ChatGPTError(
+                f"Windows не открыл ссылку (ShellExecuteW код {code}). "
+                "Проверьте приложение по умолчанию для HTTP и HTTPS."
+            )
         return True
-    return bool(webbrowser.open(target, new=2, autoraise=True))
+    if not webbrowser.open(target, new=2, autoraise=True):
+        raise ChatGPTError("Система не смогла запустить браузер по умолчанию для ссылки.")
+    return True
 
 
 class ChatGPTWeb:
@@ -122,9 +132,13 @@ class ChatGPTWeb:
 
     # ------------------------------------------------------------ browser
     def _channels(self):
+        # Prefer Playwright's isolated Chromium in auto mode: it avoids profile,
+        # extension and version conflicts with everyday Chrome. If the user chose
+        # a specific channel, try it first but still recover through other channels.
+        order = ["chromium", "msedge", "chrome"]
         if self.browser in ("msedge", "chrome", "chromium"):
-            return [self.browser]
-        return ["msedge", "chrome", "chromium"] if os.name == "nt" else ["chrome", "chromium", "msedge"]
+            return [self.browser] + [channel for channel in order if channel != self.browser]
+        return order
 
     def _open(self, visible: bool):
         # A persistent context can outlive its page reference in our object. This
@@ -159,17 +173,25 @@ class ChatGPTWeb:
                 kw = dict(
                     user_data_dir=str(self.profile),
                     headless=False,
-                    args=args,
+                    args=args + ["--disable-extensions", "--disable-background-networking"],
                     ignore_default_args=["--enable-automation"],
                     viewport=None,
                     locale="ru-RU",
+                    timeout=15000,
                 )
                 if channel != "chromium":
                     kw["channel"] = channel
                 self._ctx = self._pw.chromium.launch_persistent_context(**kw)
                 break
             except Exception as exc:  # noqa: BLE001
-                errors.append(f"{channel}: {str(exc).splitlines()[0][:160]}")
+                # Preserve the diagnostic tail: TargetClosedError alone is only a
+                # symptom; browser logs often name the actual missing executable,
+                # locked profile, missing display/runtime, or permission failure.
+                lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+                useful = [line for line in lines if any(token in line.lower() for token in
+                          ("error", "failed", "missing", "lock", "denied", "browser logs", "looks like", "executable"))]
+                details = " | ".join((useful or lines)[-4:])[:700]
+                errors.append(f"{channel}: {details or type(exc).__name__}")
         if self._ctx is None:
             self._close_impl()
             raise ChatGPTError(
@@ -192,9 +214,9 @@ class ChatGPTWeb:
 
     def _goto(self, url=None):
         page = self._page
-        page.goto(url or self.url, wait_until="domcontentloaded", timeout=60000)
+        page.goto(url or self.url, wait_until="domcontentloaded", timeout=25000)
         try:
-            page.wait_for_selector(PROMPT + ", " + LOGIN_BTN, timeout=30000)
+            page.wait_for_selector(PROMPT + ", " + LOGIN_BTN, timeout=8000)
         except Exception:
             pass
 
@@ -243,14 +265,17 @@ class ChatGPTWeb:
 
         return self._call(job, timeout=wait_seconds + 120)
 
-    def status(self) -> bool:
+    def status(self, visible: bool | None = None) -> bool:
+        """Check the JARVIS profile; visible=True opens it for the user to inspect/login."""
         def job():
-            self._open(visible=self.show)
+            self._open(visible=self.show if visible is None else visible)
             self._goto()
             self.logged_in = self._check_login()
             return self.logged_in
 
-        return self._call(job, timeout=120)
+        # Browser launch + navigation has an explicit upper bound; return promptly
+        # instead of leaving the settings UI waiting indefinitely.
+        return self._call(job, timeout=50)
 
     def new_chat(self):
         self.new_chat_pending = True

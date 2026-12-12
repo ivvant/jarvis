@@ -1237,7 +1237,7 @@ class JarvisApp:
             if not chatgpt_web.playwright_available():
                 gpt_status.config(text="Не установлен Playwright: pip install playwright", fg=RED)
                 return
-            gpt_status.config(text="Открываю окно ChatGPT…", fg=GOLD)
+            gpt_status.config(text="Запускаю отдельное окно профиля JARVIS…", fg=GOLD)
             cfg_now = gpt_cfg()
 
             def say(t, c=TEXT_DIM):
@@ -1249,8 +1249,8 @@ class JarvisApp:
             def work():
                 try:
                     web = chatgpt_web.get(core.HOME, cfg_now)
-                    ok = web.login(on_status=say) if fn_name == "login" else web.status()
-                    say("Статус: вход выполнен ✓" if ok else "Статус: вход не выполнен. Нажмите «Войти в ChatGPT».", GREEN if ok else RED)
+                    ok = web.login(on_status=say) if fn_name == "login" else web.status(visible=True)
+                    say("Статус: вход выполнен ✓ в профиле JARVIS" if ok else "В профиле JARVIS вход не подтверждён. Для входа нажмите «Войти для автоматизации JARVIS».", GREEN if ok else RED)
                 except Exception as exc:
                     say("Ошибка: " + str(exc)[:300], RED)
 
@@ -1263,15 +1263,15 @@ class JarvisApp:
             import chatgpt_web
             try:
                 if chatgpt_web.open_in_default_browser(gpt_url.get().strip() or core.DEFAULTS["chatgpt_url"]):
-                    gpt_status.config(text="ChatGPT открыт в браузере Windows по умолчанию. Этот браузер не подключён к автоматизации JARVIS.", fg=GREEN)
+                    gpt_status.config(text="Windows передал ссылку браузеру по умолчанию. Это не означает вход или подключение JARVIS; для автоматизации используйте отдельный вход ниже.", fg=GOLD)
                 else:
                     gpt_status.config(text="Windows не подтвердил открытие браузера. Проверьте приложение по умолчанию для HTTP/HTTPS.", fg=RED)
             except Exception as exc:
                 gpt_status.config(text="Не удалось открыть браузер по умолчанию: " + str(exc)[:250], fg=RED)
 
         button(gpt_row, "Открыть в браузере Windows по умолчанию", open_chatgpt_default, True).pack(side="left")
+        button(gpt_row, "Проверить вход в профиле JARVIS", lambda: gpt_run("status")).pack(side="left", padx=6)
         button(gpt, "Войти для автоматизации JARVIS", lambda: gpt_run("login")).pack(anchor="w", pady=(6, 0))
-        button(gpt_row, "Проверить вход", lambda: gpt_run("status")).pack(side="left", padx=6)
         label(gpt, "После отдельного входа для автоматизации выберите «ChatGPT (веб)» в разделе Ассистент. Браузер Windows по умолчанию открывается лишь для обычного просмотра/входа; JARVIS не может использовать его cookies или управлять его вкладкой. Команды ПК по-прежнему выполняются локально.", TEXT_DIM)
 
         # ------------------------------------------------ Голос

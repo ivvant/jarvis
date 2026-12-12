@@ -88,8 +88,19 @@ def main():
 
     if chatgpt_web.playwright_available():
         ok("Playwright установлен. Профиль: " + str(core.HOME / "chatgpt_profile"))
+        try:
+            from playwright.sync_api import sync_playwright
+            with sync_playwright() as pw:
+                exe = pw.chromium.executable_path
+                ok("Playwright Chromium: " + exe)
+                if not os.path.isfile(exe):
+                    warn("Chromium не найден. Выполните: python -m playwright install chromium")
+        except Exception as exc:
+            warn(f"Проверка Chromium: {type(exc).__name__}: {exc}")
+        print("  Внешний браузер по умолчанию и профиль Playwright — разные сессии.")
+        print("  Запуск диагностического окна не выполняется: нажмите «Проверить вход в профиле JARVIS» в настройках.")
     else:
-        warn("pip install playwright")
+        warn("Playwright не установлен: python -m pip install playwright")
     print("\nГотово.")
 
 

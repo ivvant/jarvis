@@ -18,10 +18,34 @@ class DefaultBrowserTest:
     def run(self):
         # Verify the OS URL handler gets the normalized target, without launching
         # an actual browser in the test environment.
+        class FakeShellExecute:
+            def __init__(self, result):
+                self.result = result
+                self.calls = []
+            def __call__(self, *args):
+                self.calls.append(args)
+                return self.result
+
+        assert chatgpt_web.ChatGPTWeb(Path("."), browser="auto")._channels() == ["chromium", "msedge", "chrome"]
+        assert chatgpt_web.ChatGPTWeb(Path("."), browser="chrome")._channels() == ["chrome", "chromium", "msedge"]
+
+        fake_shell = FakeShellExecute(42)
         with patch.object(chatgpt_web.sys, "platform", "win32"):
-            with patch.object(chatgpt_web.os, "startfile", create=True) as startfile:
+            with patch.object(chatgpt_web.ctypes, "windll", create=True) as windll:
+                windll.shell32.ShellExecuteW = fake_shell
                 assert chatgpt_web.open_in_default_browser("chatgpt.com") is True
-                startfile.assert_called_once_with("https://chatgpt.com")
+        assert fake_shell.calls[0][2] == "https://chatgpt.com"
+
+        fake_shell.result = 31
+        with patch.object(chatgpt_web.sys, "platform", "win32"):
+            with patch.object(chatgpt_web.ctypes, "windll", create=True) as windll:
+                windll.shell32.ShellExecuteW = fake_shell
+                try:
+                    chatgpt_web.open_in_default_browser("chatgpt.com")
+                except chatgpt_web.ChatGPTError as exc:
+                    assert "код 31" in str(exc)
+                else:
+                    raise AssertionError("Windows ShellExecute failure must not report success")
 
         with patch.object(chatgpt_web.sys, "platform", "linux"):
             with patch.object(chatgpt_web.webbrowser, "open", return_value=True) as opener:
